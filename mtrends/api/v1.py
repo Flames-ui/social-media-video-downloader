@@ -1,0 +1,456 @@
+"""Versioned public API: /api/v1/..."""
+from __future__ import annotations
+
+import shutil
+import zipfile
+from dataclasses import asdict
+from pathlib import Path
+from typing import Awaitable, Callable, Optional
+
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
+
+from ..config import get_settings
+from ..errors import AppError, InvalidParameter, NotFound
+from ..jobs.manager import JobContext, JobManager
+from ..media import operations as ops
+from ..media.ffmpeg import MediaInfo
+from ..platforms.base import DownloadRequest
+from ..platforms.registry import registry
+from ..security.files import clean_title
+from ..security.ratelimit import client_ip, job_rate_limit, rate_limit
+from ..security.signing import verify_token
+from ..security.urls import validate_public_url
+from ..storage import get_storage
+from .deps import get_manager
+from .schemas import AnalyzeRequest, DownloadRequestModel, ErrorResponse
+from .uploads import resolve_source
+from .views import job_view
+
+router = APIRouter(prefix="/api/v1", responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse},
+                                                413: {"model": ErrorResponse}, 415: {"model": ErrorResponse},
+                                                422: {"model": ErrorResponse}, 429: {"model": ErrorResponse},
+                                                503: {"model": ErrorResponse}})
+
+
+def ok(data, status: int = 200) -> JSONResponse:
+    return JSONResponse({"success": True, "data": data}, status_code=status)
+
+
+# ------------------------------------------------------------------ catalog
+
+TOOLS = [
+    {"id": "video-downloader", "endpoint": "POST /api/v1/media/download", "input": "url"},
+    {"id": "video-to-mp3", "endpoint": "POST /api/v1/media/download (mode=audio) or POST /api/v1/tools/audio-extract", "input": "url|file"},
+    {"id": "thumbnail-downloader", "endpoint": "POST /api/v1/media/download (mode=thumbnail)", "input": "url"},
+    {"id": "video-converter", "endpoint": "POST /api/v1/tools/convert", "input": "file"},
+    {"id": "video-compressor", "endpoint": "POST /api/v1/tools/compress", "input": "file"},
+    {"id": "video-trimmer", "endpoint": "POST /api/v1/tools/trim", "input": "file"},
+    {"id": "video-cropper", "endpoint": "POST /api/v1/tools/crop", "input": "file"},
+    {"id": "video-resizer", "endpoint": "POST /api/v1/tools/resize", "input": "file"},
+    {"id": "video-rotator", "endpoint": "POST /api/v1/tools/rotate", "input": "file"},
+    {"id": "video-merger", "endpoint": "POST /api/v1/tools/merge (kind=video)", "input": "files"},
+    {"id": "audio-merger", "endpoint": "POST /api/v1/tools/merge (kind=audio)", "input": "files"},
+    {"id": "audio-extractor", "endpoint": "POST /api/v1/tools/audio-extract", "input": "file"},
+    {"id": "audio-converter", "endpoint": "POST /api/v1/tools/convert (format=mp3|wav|aac|flac|...)", "input": "file"},
+    {"id": "audio-trimmer", "endpoint": "POST /api/v1/tools/trim", "input": "file"},
+    {"id": "audio-normalizer", "endpoint": "POST /api/v1/tools/normalize", "input": "file"},
+    {"id": "thumbnail-maker", "endpoint": "POST /api/v1/tools/thumbnail", "input": "file"},
+    {"id": "frame-extractor", "endpoint": "POST /api/v1/tools/frames", "input": "file"},
+    {"id": "gif-maker", "endpoint": "POST /api/v1/tools/gif", "input": "file"},
+    {"id": "video-splitter", "endpoint": "POST /api/v1/tools/split", "input": "file"},
+    {"id": "whatsapp-video", "endpoint": "POST /api/v1/tools/whatsapp", "input": "file"},
+    {"id": "image-converter", "endpoint": "POST /api/v1/tools/image", "input": "file"},
+    {"id": "media-inspector", "endpoint": "POST /api/v1/tools/inspect", "input": "file"},
+]
+
+
+@router.get("/platforms", summary="Platform capability registry", dependencies=[Depends(rate_limit)])
+async def platforms():
+    return ok({"platforms": [a.describe() for a in registry.all()],
+               "status_legend": {
+                   "supported_tested": "Passed a live test on last_verified.",
+                   "supported_with_limitations": "Works for some public content; see notes.",
+                   "requires_authorized_authentication": "Usually needs a signed-in, authorized account.",
+                   "official_api_only": "Only an official API is permitted; downloads are not offered.",
+                   "experimental": "Implemented but not live-verified.",
+                   "unsupported": "Not offered.",
+               }})
+
+
+@router.get("/tools", summary="Tool catalogue for the MTrends frontend", dependencies=[Depends(rate_limit)])
+async def tools():
+    s = get_settings()
+    from ..media.ffmpeg import ffmpeg_available
+    return ok({"tools": TOOLS, "ffmpeg_available": ffmpeg_available(),
+               "limits": {"max_upload_mb": s.max_upload_bytes // 1048576, "max_download_mb": s.max_download_bytes // 1048576,
+                          "max_duration_seconds": s.max_media_duration_seconds, "max_merge_inputs": s.max_merge_inputs,
+                          "job_ttl_seconds": s.job_ttl_seconds},
+               "formats": {"video": list(ops.VIDEO_FORMATS), "audio": list(ops.AUDIO_FORMATS), "image": list(ops.IMAGE_FORMATS)}})
+
+
+# ------------------------------------------------------------------ media
+
+@router.post("/media/analyze", summary="Detect platform and read real metadata/formats", dependencies=[Depends(job_rate_limit)])
+async def analyze(body: AnalyzeRequest):
+    url = await validate_public_url(body.url)
+    adapter = registry.resolve(url)
+    meta = await adapter.analyze(url)
+    data = asdict(meta)
+    data["platform_info"] = adapter.describe()
+    return ok(data)
+
+
+@router.post("/media/download", status_code=202, summary="Start a download job", dependencies=[Depends(job_rate_limit)])
+async def download(body: DownloadRequestModel, request: Request, mgr: JobManager = Depends(get_manager)):
+    url = await validate_public_url(body.url)
+    adapter = registry.resolve(url)
+    if body.mode == "audio" and not adapter.supports_audio:
+        raise InvalidParameter(f"Audio-only download is not available for {adapter.name}.")
+    req = DownloadRequest(url=url, mode=body.mode, quality=body.quality, audio_format=body.audio_format, format_id=body.format_id)
+    if body.mode == "video" and not body.format_id and body.quality != "best" and body.quality not in ("2160", "1440", "1080", "720", "480", "360", "240"):
+        raise InvalidParameter("quality must be 'best' or one of 2160, 1440, 1080, 720, 480, 360, 240.")
+
+    async def handler(ctx: JobContext):
+        await ctx.stage("fetching media information")
+        res = await adapter.download(req, ctx.work_dir, on_progress=ctx.progress, cancel_event=ctx.cancel_event)
+        await ctx.stage("storing file")
+        name = f"{'thumbnail' if body.mode == 'thumbnail' else 'media'}.{res.ext}"
+        label = {"audio": f"Audio ({res.ext.upper()})", "thumbnail": "Thumbnail"}.get(body.mode, f"Video ({res.ext.upper()})")
+        ctx.add_output(res.path, name=name, filename=f"{clean_title(res.title)}.{res.ext}", mime=res.mime, label=label)
+        return {"title": res.title, "platform": adapter.id}
+
+    job = mgr.submit("download", handler, client=client_ip(request), params={"url": url, "mode": body.mode, "quality": body.quality},
+                     meta={"platform": adapter.id})
+    return ok(job_view(job), 202)
+
+
+# ------------------------------------------------------------------ jobs
+
+@router.get("/jobs/{job_id}", summary="Job status (poll this)")
+async def job_status(job_id: str, mgr: JobManager = Depends(get_manager)):
+    return ok(job_view(mgr.get(job_id)))
+
+
+@router.post("/jobs/{job_id}/cancel", summary="Cancel a queued or running job", dependencies=[Depends(rate_limit)])
+async def job_cancel(job_id: str, mgr: JobManager = Depends(get_manager)):
+    return ok(job_view(mgr.cancel(job_id)))
+
+
+@router.get("/jobs/{job_id}/download", summary="Download a job output (signed link; supports HTTP Range)")
+async def job_download(job_id: str, token: str = Query(..., max_length=200), output: Optional[str] = Query(None, max_length=128),
+                       mgr: JobManager = Depends(get_manager)):
+    job = mgr.get(job_id)
+    if job.status != "succeeded" or not job.outputs:
+        raise NotFound("This file is not available.")
+    out = next((o for o in job.outputs if o["name"] == (output or job.outputs[0]["name"])), None)
+    if out is None or not verify_token(get_settings().signing_secret, job_id, out["name"], token):
+        raise NotFound("This download link is invalid or has expired.")
+    return get_storage().response(job_id, out["name"], filename=out["filename"], mime=out["mime"])
+
+
+# ------------------------------------------------------------------ tools helpers
+
+Op = Callable[[JobContext, Path, MediaInfo, Optional[str]], Awaitable[Optional[dict]]]
+
+
+async def _tool_job(kind: str, request: Request, mgr: JobManager, *, file: Optional[UploadFile], source_job_id, source_output,
+                    source_token, op: Op, params: dict, expect=("video", "audio")):
+    job_rate_limit(request)
+    work = mgr.prepare_dir()
+    try:
+        src, info, title = await resolve_source(file=file, source_job_id=source_job_id, source_output=source_output,
+                                                source_token=source_token, dest_dir=work, expect=expect)
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+
+    async def handler(ctx: JobContext):
+        return await op(ctx, src, info, title)
+
+    job = mgr.submit(kind, handler, client=client_ip(request), params=params, meta={"input": info.to_dict()}, prepared_dir=work)
+    return ok(job_view(job), 202)
+
+
+def _octx(ctx: JobContext, stage: str) -> ops.OpContext:
+    return ops.OpContext(work_dir=ctx.work_dir, cancel_event=ctx.cancel_event, on_progress=ctx.scaled(0.0, 0.99, stage))
+
+
+def _store(ctx: JobContext, path: Path, title: Optional[str], suffix: str, label: str, extra: Optional[dict] = None) -> dict:
+    ext = path.suffix.lstrip(".")
+    return ctx.add_output(path, name=f"{suffix}.{ext}", filename=f"{clean_title(title)}_{suffix}.{ext}",
+                          mime=ops.MIME.get(ext, "application/octet-stream"), label=label, extra=extra)
+
+
+async def _store_with_info(ctx: JobContext, path: Path, title, suffix, label) -> dict:
+    from ..media.ffmpeg import probe
+    info = await probe(path)
+    _store(ctx, path, title, suffix, label, extra={"media": info.to_dict()})
+    return {"output_media": info.to_dict()}
+
+
+# ------------------------------------------------------------------ tools
+
+@router.post("/tools/convert", status_code=202, summary="Convert video (mp4/webm/mov/mkv) or audio (mp3/wav/aac/flac/...)")
+async def tool_convert(request: Request, format: str = Form(...), bitrate: Optional[int] = Form(None),
+                       file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                       source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                       mgr: JobManager = Depends(get_manager)):
+    fmt = format.lower().strip()
+    if fmt not in ops.VIDEO_FORMATS and fmt not in ops.AUDIO_FORMATS:
+        raise InvalidParameter(f"format must be one of {', '.join([*ops.VIDEO_FORMATS, *ops.AUDIO_FORMATS])}.")
+
+    async def op(ctx, src, info, title):
+        await ctx.stage("converting")
+        if fmt in ops.VIDEO_FORMATS:
+            out = await ops.convert_video(_octx(ctx, "converting"), src, info, fmt)
+        else:
+            out = await ops.extract_audio(_octx(ctx, "converting"), src, info, fmt=fmt, bitrate=bitrate)
+        return await _store_with_info(ctx, out, title, "converted", f"Converted ({fmt.upper()})")
+
+    return await _tool_job("convert", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"format": fmt})
+
+
+@router.post("/tools/compress", status_code=202, summary="Compress video by quality or to a target size")
+async def tool_compress(request: Request, target_mb: Optional[float] = Form(None), quality: str = Form("medium"),
+                        max_height: Optional[int] = Form(None), file: Optional[UploadFile] = File(None),
+                        source_job_id: Optional[str] = Form(None), source_output: Optional[str] = Form(None),
+                        source_token: Optional[str] = Form(None), mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        out = await ops.compress_video(_octx(ctx, "compressing"), src, info, target_mb=target_mb, quality=quality, max_height=max_height)
+        return await _store_with_info(ctx, out, title, "compressed", "Compressed MP4")
+    return await _tool_job("compress", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"target_mb": target_mb, "quality": quality, "max_height": max_height},
+                           expect=("video",))
+
+
+@router.post("/tools/trim", status_code=202, summary="Trim video or audio")
+async def tool_trim(request: Request, start: float = Form(0.0), end: Optional[float] = Form(None),
+                    file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                    source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                    mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        ext = "mp4" if info.has_video and not info.is_image else ("mp3" if src.suffix.lower() not in (".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus") else src.suffix.lstrip(".").lower())
+        out = await ops.trim(_octx(ctx, "trimming"), src, info, start=start, end=end, ext=ext)
+        return await _store_with_info(ctx, out, title, "trimmed", "Trimmed")
+    return await _tool_job("trim", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"start": start, "end": end})
+
+
+@router.post("/tools/crop", status_code=202, summary="Crop video to a rectangle")
+async def tool_crop(request: Request, x: int = Form(...), y: int = Form(...), width: int = Form(...), height: int = Form(...),
+                    file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                    source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                    mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        out = await ops.crop(_octx(ctx, "cropping"), src, info, x=x, y=y, width=width, height=height)
+        return await _store_with_info(ctx, out, title, "cropped", "Cropped MP4")
+    return await _tool_job("crop", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"x": x, "y": y, "width": width, "height": height}, expect=("video",))
+
+
+@router.post("/tools/resize", status_code=202, summary="Resize video")
+async def tool_resize(request: Request, width: Optional[int] = Form(None), height: Optional[int] = Form(None),
+                      file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                      source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                      mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        out = await ops.resize(_octx(ctx, "resizing"), src, info, width=width, height=height)
+        return await _store_with_info(ctx, out, title, "resized", "Resized MP4")
+    return await _tool_job("resize", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"width": width, "height": height}, expect=("video",))
+
+
+@router.post("/tools/rotate", status_code=202, summary="Rotate video 90/180/270 degrees clockwise")
+async def tool_rotate(request: Request, degrees: int = Form(...), file: Optional[UploadFile] = File(None),
+                      source_job_id: Optional[str] = Form(None), source_output: Optional[str] = Form(None),
+                      source_token: Optional[str] = Form(None), mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        out = await ops.rotate(_octx(ctx, "rotating"), src, info, degrees=degrees)
+        return await _store_with_info(ctx, out, title, "rotated", "Rotated MP4")
+    return await _tool_job("rotate", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"degrees": degrees}, expect=("video",))
+
+
+@router.post("/tools/merge", status_code=202, summary="Merge several videos or audio files in order")
+async def tool_merge(request: Request, files: list[UploadFile] = File(...), kind: str = Form("video"),
+                     format: str = Form("mp3"), bitrate: Optional[int] = Form(None), mgr: JobManager = Depends(get_manager)):
+    from .uploads import save_upload
+    job_rate_limit(request)
+    s = get_settings()
+    if kind not in ("video", "audio"):
+        raise InvalidParameter("kind must be video or audio.")
+    if not 2 <= len(files) <= s.max_merge_inputs:
+        raise InvalidParameter(f"Upload between 2 and {s.max_merge_inputs} files.")
+    work = mgr.prepare_dir()
+    try:
+        saved = [await save_upload(f, work, i, expect=("video",) if kind == "video" else ("video", "audio")) for i, f in enumerate(files)]
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    paths = [p for p, _ in saved]
+    infos = [i for _, i in saved]
+
+    async def handler(ctx: JobContext):
+        if kind == "video":
+            out = await ops.merge_videos(_octx(ctx, "merging"), paths, infos)
+        else:
+            out = await ops.merge_audio(_octx(ctx, "merging"), paths, infos, fmt=format, bitrate=bitrate)
+        return await _store_with_info(ctx, out, "merged", "merged", f"Merged {kind}")
+
+    job = mgr.submit("merge", handler, client=client_ip(request), params={"kind": kind, "inputs": len(paths)},
+                     meta={"inputs": [i.to_dict() for i in infos]}, prepared_dir=work)
+    return ok(job_view(job), 202)
+
+
+@router.post("/tools/audio-extract", status_code=202, summary="Extract the audio track (video to MP3 etc.)")
+async def tool_audio_extract(request: Request, format: str = Form("mp3"), bitrate: Optional[int] = Form(None),
+                             file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                             source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                             mgr: JobManager = Depends(get_manager)):
+    fmt = format.lower()
+
+    async def op(ctx, src, info, title):
+        out = await ops.extract_audio(_octx(ctx, "extracting audio"), src, info, fmt=fmt, bitrate=bitrate)
+        return await _store_with_info(ctx, out, title, "audio", f"Audio ({fmt.upper()})")
+    return await _tool_job("audio-extract", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"format": fmt, "bitrate": bitrate})
+
+
+@router.post("/tools/normalize", status_code=202, summary="Loudness-normalize audio (EBU R128)")
+async def tool_normalize(request: Request, format: str = Form("mp3"), target_lufs: float = Form(-14.0),
+                         file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                         source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                         mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        out = await ops.normalize_audio(_octx(ctx, "normalizing"), src, info, fmt=format.lower(), target_lufs=target_lufs)
+        return await _store_with_info(ctx, out, title, "normalized", "Normalized audio")
+    return await _tool_job("normalize", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"format": format, "target_lufs": target_lufs})
+
+
+@router.post("/tools/thumbnail", status_code=202, summary="Grab a still image from a video")
+async def tool_thumbnail(request: Request, at: Optional[float] = Form(None), format: str = Form("jpg"), width: Optional[int] = Form(None),
+                         file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                         source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                         mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        await ctx.stage("extracting frame")
+        out = await ops.thumbnail(_octx(ctx, "extracting frame"), src, info, at=at, fmt=format.lower(), width=width)
+        return await _store_with_info(ctx, out, title, "thumbnail", "Thumbnail")
+    return await _tool_job("thumbnail", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"at": at, "format": format}, expect=("video",))
+
+
+@router.post("/tools/frames", status_code=202, summary="Extract frames at an interval (ZIP)")
+async def tool_frames(request: Request, every_seconds: float = Form(1.0), max_frames: int = Form(30), format: str = Form("jpg"),
+                      file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                      source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                      mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        frames = await ops.extract_frames(_octx(ctx, "extracting frames"), src, info, every_seconds=every_seconds,
+                                          max_frames=max_frames, fmt=format.lower())
+        if not frames:
+            raise AppError("No frames could be extracted.", code="processing_failed", status_code=500)
+        await ctx.stage("packaging")
+        zpath = ctx.work_dir / "frames.zip"
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+            for f in frames:
+                z.write(f, f.name)
+        _store(ctx, zpath, title, "frames", f"{len(frames)} frames (ZIP)", extra={"frame_count": len(frames)})
+        return {"frame_count": len(frames)}
+    return await _tool_job("frames", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"every_seconds": every_seconds, "max_frames": max_frames},
+                           expect=("video",))
+
+
+@router.post("/tools/gif", status_code=202, summary="Make a GIF from part of a video")
+async def tool_gif(request: Request, start: float = Form(0.0), duration: float = Form(5.0), fps: int = Form(12), width: int = Form(480),
+                   file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                   source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                   mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        out = await ops.make_gif(_octx(ctx, "making GIF"), src, info, start=start, duration=duration, fps=fps, width=width)
+        return await _store_with_info(ctx, out, title, "animation", "Animated GIF")
+    return await _tool_job("gif", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"start": start, "duration": duration, "fps": fps, "width": width},
+                           expect=("video",))
+
+
+@router.post("/tools/split", status_code=202, summary="Split a video into equal-length clips (ZIP)")
+async def tool_split(request: Request, clip_seconds: int = Form(30), file: Optional[UploadFile] = File(None),
+                     source_job_id: Optional[str] = Form(None), source_output: Optional[str] = Form(None),
+                     source_token: Optional[str] = Form(None), mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        clips = await ops.split_clips(_octx(ctx, "splitting"), src, info, clip_seconds=clip_seconds)
+        await ctx.stage("packaging")
+        zpath = ctx.work_dir / "clips.zip"
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+            for c in clips:
+                z.write(c, c.name)
+        _store(ctx, zpath, title, "clips", f"{len(clips)} clips (ZIP)", extra={"clip_count": len(clips)})
+        return {"clip_count": len(clips)}
+    return await _tool_job("split", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"clip_seconds": clip_seconds}, expect=("video",))
+
+
+@router.post("/tools/whatsapp", status_code=202, summary="WhatsApp pack: <16 MB MP4, 30 s Status clips, MP3")
+async def tool_whatsapp(request: Request, file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                        source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                        mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        from ..media.ffmpeg import probe
+        oc = ops.OpContext(work_dir=ctx.work_dir, cancel_event=ctx.cancel_event, on_progress=ctx.scaled(0, 0.5, "compressing for WhatsApp"))
+        small = await ops.compress_video(oc, src, info, target_mb=15.0 if (info.size_bytes or 0) > 15 * 1048576 else None,
+                                         quality="high", max_height=720)
+        sinfo = await probe(small)
+        _store(ctx, small, title, "whatsapp", f"WhatsApp-ready MP4 ({(sinfo.size_bytes or 0) / 1048576:.1f} MB)",
+               extra={"under_16mb": (sinfo.size_bytes or 0) < 16 * 1048576})
+        result = {}
+        if (info.duration or 0) > 30:
+            oc.on_progress = ctx.scaled(0.5, 0.85, "making Status clips")
+            clips = await ops.split_clips(oc, src, info, clip_seconds=30)
+            zpath = ctx.work_dir / "status_clips.zip"
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+                for c in clips:
+                    z.write(c, c.name)
+            _store(ctx, zpath, title, "status_clips", f"{len(clips)} Status clips, 30 s each (ZIP)")
+            result["clip_count"] = len(clips)
+        if info.has_audio:
+            oc.on_progress = ctx.scaled(0.85, 0.99, "extracting audio")
+            mp3 = await ops.extract_audio(oc, src, info, fmt="mp3", bitrate=192)
+            _store(ctx, mp3, title, "audio", "Audio MP3")
+        return result
+    return await _tool_job("whatsapp", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={}, expect=("video",))
+
+
+@router.post("/tools/image", status_code=202, summary="Convert / resize an image (jpg, png, webp)")
+async def tool_image(request: Request, format: str = Form("jpg"), width: Optional[int] = Form(None), height: Optional[int] = Form(None),
+                     file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                     source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                     mgr: JobManager = Depends(get_manager)):
+    async def op(ctx, src, info, title):
+        await ctx.stage("converting image")
+        out = await ops.image_convert(_octx(ctx, "converting image"), src, info, fmt=format.lower(), width=width, height=height)
+        return await _store_with_info(ctx, out, title, "image", f"Image ({format.upper()})")
+    return await _tool_job("image", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
+                           source_token=source_token, op=op, params={"format": format, "width": width, "height": height},
+                           expect=("image",))
+
+
+@router.post("/tools/inspect", summary="Read real media information with ffprobe (synchronous)")
+async def tool_inspect(request: Request, file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
+                       source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
+                       mgr: JobManager = Depends(get_manager)):
+    job_rate_limit(request)
+    work = mgr.prepare_dir()
+    try:
+        src, info, _ = await resolve_source(file=file, source_job_id=source_job_id, source_output=source_output,
+                                            source_token=source_token, dest_dir=work, expect=("video", "audio", "image"))
+        data = info.to_dict()
+        data["size_bytes"] = data["size_bytes"] or src.stat().st_size
+        return ok(data)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

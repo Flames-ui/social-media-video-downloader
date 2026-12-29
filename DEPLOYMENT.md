@@ -1,0 +1,58 @@
+# Deployment
+
+The service is one container: FastAPI + in-process workers + FFmpeg. It needs a **persistent disk** for `/data` (job DB and files) unless you use S3 storage.
+
+**Sizing**: at least 1 vCPU / 1 GB RAM for light use; 2 vCPU / 2 GB recommended (`MAX_CONCURRENT_JOBS=2`). Free tiers with 512 MB RAM that sleep are not suitable for video processing.
+
+> Run **one instance** (one Uvicorn worker). Job state and rate limits live in that process; see ARCHITECTURE.md "Scaling path" before scaling out.
+
+## Option A — Render (Blueprint)
+
+`render.yaml` is ready. It uses the Dockerfile (Render's native Python runtime cannot `apt-get install ffmpeg`).
+
+1. Render dashboard → **New → Blueprint** → pick this repo.
+2. Confirm the plan (starter or above) and the 10 GB disk at `/data`.
+3. `SIGNING_SECRET` is generated automatically. Adjust `CORS_ORIGINS` if your frontend domain differs.
+4. Deploy. Health check: `/health`. Then open `https://<service>.onrender.com/ready` — every check should be `true`.
+5. Optional: add a custom domain (e.g. `api.mtrends.online`) and set `PUBLIC_BASE_URL` to it.
+
+Why the old config failed: it ran `gunicorn app:app` (there is no `app.py` and gunicorn wasn't installed), pinned Python 3.10 (yt-dlp needs ≥3.11), and used `apt-get` in the build command, which Render's Python runtime does not allow.
+
+## Option B — Any VPS with Docker (Hetzner, DigitalOcean, Contabo, …)
+
+```bash
+git clone https://github.com/Flames-ui/social-media-video-downloader.git mtrends-api && cd mtrends-api
+cp .env.example .env
+python3 -c "import secrets;print('SIGNING_SECRET='+secrets.token_urlsafe(48))" >> .env   # then remove the empty SIGNING_SECRET= line
+nano deploy/Caddyfile                       # set your API hostname; point its DNS A record at the server
+docker compose up -d --build
+curl https://api.mtrends.online/ready
+```
+Caddy terminates HTTPS with automatic certificates and proxies to the API. Data lives in the `mtrends-data` volume.
+
+Updating:
+```bash
+git pull && docker compose up -d --build     # in-flight jobs are marked worker_restarted on start-up
+```
+
+## Option C — Fly.io / Railway / Koyeb
+Any platform that builds a Dockerfile works. Requirements: a persistent volume mounted at `/data` (or `STORAGE_BACKEND=s3`), one instance, the env vars from `.env.example`, health check on `/health`.
+
+## Storage
+- **local** (default): files under `/data/storage`, served by the API with Range support.
+- **s3**: install boto3 (`pip install boto3`, or add it to `requirements.txt` before building), set `STORAGE_BACKEND=s3`, `S3_BUCKET`, `S3_ENDPOINT_URL` (for R2/B2/MinIO), `S3_REGION` and AWS credentials. Downloads redirect to presigned URLs. Add a bucket lifecycle rule deleting objects after 1 day as a safety net.
+
+## Frontend integration (mtrends.online)
+- Set `CORS_ORIGINS` to the frontend origins.
+- Use `/api/v1/platforms` to decide which download tools to show, `/api/v1/tools` for the tool catalogue.
+- Pattern: POST → 202 job → poll `GET /jobs/{id}` every 1–2 s → show `progress` (or indeterminate when `null`) → link `outputs[].download_url`.
+
+## Operations
+- **Logs**: stdout, one line per request with `rid=<request id>`; errors include the same id shown to users.
+- **Monitoring**: alert on `/ready` failing; watch disk usage of `/data`.
+- **Keep yt-dlp fresh**: platforms break extractors weekly. Bump the pin in `requirements.txt` regularly, run `MTRENDS_LIVE=1 pytest tests/live`, redeploy.
+- **Rebuild the image monthly** for FFmpeg/Debian security patches.
+- **Backups**: none needed for media (temporary). `/data/jobs.sqlite3` holds only short-lived job state.
+
+## Rollback
+Render: "Rollback" to the previous deploy. Docker: `git checkout <previous commit> && docker compose up -d --build`. The previous version's endpoints are still served by the legacy routes, so the old frontend keeps working either way.

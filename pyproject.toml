@@ -1,13 +1,25 @@
 [project]
-name = "Social Media Video Downloader"
-version = "0.1.0"
-description = "A FastAPI backend using yt-dlp to download and stream videos from YouTube, TikTok, Facebook, Instagram, Twitter, and more. Supports resolution selection, original filenames, and browser streaming. Easy to integrate with web or mobile apps. For educational use only."
+name = "mtrends-media-tools"
+version = "2.0.0"
+description = "MTrends Media Tools backend: secure multi-platform media download, conversion and processing API (FastAPI + yt-dlp + FFmpeg)."
 readme = "README.md"
 requires-python = ">=3.12"
+license = { text = "See repository" }
 dependencies = [
-    "fastapi>=0.116.1",
-    "python-dotenv>=1.1.1",
-    "python-multipart>=0.0.20",
-    "uvicorn>=0.35.0",
-    "yt-dlp>=2025.7.21",
+    "fastapi==0.170.2",
+    "uvicorn[standard]==0.58.0",
+    "yt-dlp[default]==2026.12.12",
+    "httpx==0.29.0",
+    "python-multipart==0.0.37",
 ]
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.35"]
+dev = ["pytest>=8", "pip-audit>=2.7", "bandit>=1.7"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.setuptools]
+packages = ["mtrends"]

@@ -1,13 +1,27 @@
+# Render Blueprint. The old config used `gunicorn app:app` (no app.py, gunicorn not installed),
+# Python 3.10 (yt-dlp needs >=3.11) and apt-get in buildCommand (not allowed on Render's native
+# Python runtime), so it could never start. Docker runtime fixes all three and ships FFmpeg.
 services:
-
-- type: web
-  name: reelsdown-backend
-  env: python
-  plan: free
-  buildCommand: |
-  apt-get update && apt-get install -y ffmpeg
-  pip install -r requirements.txt
-  startCommand: gunicorn app:app
-  envVars:
-  - key: PYTHON_VERSION
-    value: 3.10.0
+  - type: web
+    name: mtrends-media-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter            # free instances sleep and have 512 MB RAM; too small for FFmpeg work
+    healthCheckPath: /health
+    disk:
+      name: mtrends-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATA_DIR
+        value: /data
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: SIGNING_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://mtrends.online,https://www.mtrends.online
+      - key: MAX_CONCURRENT_JOBS
+        value: "1"

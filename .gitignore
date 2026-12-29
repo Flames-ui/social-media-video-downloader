@@ -5,7 +5,12 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
 
 # Virtual environments
 .venv
+
+# Secrets and local data
 .env
+cookies.txt
+/data/

@@ -1,5 +1,7 @@
-fastapi==0.111.0
-uvicorn==0.30.1
-yt-dlp>=2024.4.9
-httpx==0.27.0
-python-dotenv==1.0.1
+# Runtime dependencies (pinned; tested together on 2026-12-29 with Python 3.12/3.13 and FFmpeg 7+).
+# Upgrade yt-dlp often: platforms change weekly. Re-run tests/live after upgrading.
+fastapi==0.170.2
+uvicorn[standard]==0.58.0
+yt-dlp[default]==2026.12.12
+httpx==0.29.0
+python-multipart==0.0.37

@@ -1,0 +1,13 @@
+# Replace api.mtrends.online with your API hostname. Caddy obtains TLS certificates automatically.
+api.mtrends.online {
+    encode gzip
+    request_body {
+        max_size 2100MB
+    }
+    reverse_proxy api:8000 {
+        transport http {
+            read_timeout 15m
+            write_timeout 15m
+        }
+    }
+}
