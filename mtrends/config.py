@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -43,7 +44,12 @@ def _list(name: str, default: list[str]) -> list[str]:
 class Settings:
     env: str = "development"
     data_dir: Path = Path("/tmp/mtrends")  # nosec B108 - dev default; Docker sets DATA_DIR=/data
-    storage_backend: str = "local"  # local | s3
+    storage_backend: str = "local"  # local | s3 | r2http (Cloudflare Containers: R2 through the Worker binding)
+    r2_gateway_url: str = "http://media-r2.internal"
+    r2_prefix: str = "media/"
+    # Shared with the Cloudflare gateway Worker. Lets the gateway assign job ids (idempotent submission and
+    # resubmission after a container restart). Empty = feature off.
+    internal_token: str = ""
     s3_bucket: str = ""
     s3_endpoint_url: str = ""
     s3_region: str = ""
@@ -114,6 +120,9 @@ def load_settings() -> Settings:
         env=os.environ.get("APP_ENV", "development").strip().lower(),
         data_dir=Path(os.environ.get("DATA_DIR", "/tmp/mtrends")),  # nosec B108
         storage_backend=os.environ.get("STORAGE_BACKEND", "local").strip().lower(),
+        r2_gateway_url=os.environ.get("R2_GATEWAY_URL", "http://media-r2.internal").rstrip("/"),
+        r2_prefix=os.environ.get("R2_PREFIX", "media/"),
+        internal_token=os.environ.get("INTERNAL_TOKEN", "").strip(),
         s3_bucket=os.environ.get("S3_BUCKET", ""),
         s3_endpoint_url=os.environ.get("S3_ENDPOINT_URL", ""),
         s3_region=os.environ.get("S3_REGION", ""),
@@ -170,8 +179,14 @@ def validate_settings(s: Settings) -> None:
             raise RuntimeError("CORS_ORIGINS='*' is not allowed in production; list the MTrends origins.")
         if s.public_base_url and not s.public_base_url.startswith("https://"):
             raise RuntimeError("PUBLIC_BASE_URL must use https:// in production.")
-    if s.storage_backend not in {"local", "s3"}:
-        raise RuntimeError("STORAGE_BACKEND must be 'local' or 's3'")
+    if s.storage_backend not in {"local", "s3", "r2http"}:
+        raise RuntimeError("STORAGE_BACKEND must be 'local', 's3' or 'r2http'")
+    if s.storage_backend == "r2http" and not s.r2_gateway_url.startswith(("http://", "https://")):
+        raise RuntimeError("STORAGE_BACKEND=r2http requires R2_GATEWAY_URL (http://… virtual host of the gateway Worker)")
+    if s.is_production and s.internal_token and len(s.internal_token) < MIN_SECRET_LENGTH:
+        raise RuntimeError(f"INTERNAL_TOKEN must be at least {MIN_SECRET_LENGTH} characters in production.")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9/_-]{0,62}/", s.r2_prefix):
+        raise RuntimeError("R2_PREFIX must be lowercase letters/digits/-/_ and end with '/'")
     if s.storage_backend == "s3" and not s.s3_bucket:
         raise RuntimeError("STORAGE_BACKEND=s3 requires S3_BUCKET")
     for name in ("max_download_bytes", "max_upload_bytes", "max_media_duration_seconds"):

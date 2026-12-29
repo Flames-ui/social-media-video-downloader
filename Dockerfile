@@ -2,7 +2,8 @@
 # MTrends Media Tools API — production image (Debian 13 slim + FFmpeg 7.1 + Python 3.12)
 # Debian 13 (trixie, current stable) ships FFmpeg 7.1. The previous base, Debian 12 (bookworm, now
 # oldstable), ships FFmpeg 5.1, older than the FFmpeg 7+ the engine and its tests target.
-FROM python:3.12-slim-trixie AS base
+# Cloudflare Containers run linux/amd64 images; pinning the platform keeps Apple-silicon builds deployable.
+FROM --platform=linux/amd64 python:3.12-slim-trixie AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

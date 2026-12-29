@@ -2,24 +2,19 @@
 
 The service is one container: FastAPI + in-process workers + FFmpeg. It needs a **persistent disk** for `/data` (job DB and files) unless you use S3 storage.
 
-**Sizing**: at least 1 vCPU / 2 GB RAM with `MAX_CONCURRENT_JOBS=1`; 2 vCPU / 4 GB for `MAX_CONCURRENT_JOBS=2`. Instances with 512 MB RAM (Render free and `starter`) are not suitable for video processing.
+**Sizing**: at least 1 vCPU / 2 GB RAM with `MAX_CONCURRENT_JOBS=1`; 2 vCPU / 4 GB for `MAX_CONCURRENT_JOBS=2`. Instances with 512 MB RAM are not suitable for video processing.
 
 > Run **one instance** (one Uvicorn worker). Job state and rate limits live in that process; a second process on the same `DATA_DIR` refuses to start (`DataDirLocked`). See ARCHITECTURE.md before scaling out.
 
 > **Production start-up checks**: with `APP_ENV=production` the app exits at start-up if `SIGNING_SECRET` is missing or shorter than 32 characters, `CORS_ORIGINS` is `*`, or `PUBLIC_BASE_URL` is not https.
 
-## Option A — Render (Blueprint)
+## Option A — Cloudflare Containers (production for mtrends.online)
 
-`render.yaml` is ready. It uses the Dockerfile (Render's native Python runtime cannot `apt-get install ffmpeg`).
+The production setup is the `mtrends-media-api` Worker in **Flames-ui/meta-trends** (`workers/media-api/`). It owns `api.mtrends.online`, keeps job records in D1, serves finished files straight from R2, and starts this image as a Cloudflare Container (one instance, `standard-2`: 1 vCPU, 6 GiB, 12 GB disk). Full steps, costs and limits: `workers/media-api/README.md` in that repo.
 
-1. Render dashboard → **New → Blueprint** → pick this repo.
-2. Confirm the plan (`standard` — 1 CPU / 2 GB — or above; `starter` has 512 MB RAM) and the 10 GB disk at `/data`.
-   `TRUSTED_PROXY_HOPS=1` matches Render's proxy. If you put Cloudflare (orange-cloud proxy) in front, set it to `2`.
-3. `SIGNING_SECRET` is generated automatically. Adjust `CORS_ORIGINS` if your frontend domain differs.
-4. Deploy. Health check: `/health`. Then open `https://<service>.onrender.com/ready` — every check should be `true`.
-5. Optional: add a custom domain (e.g. `api.mtrends.online`) and set `PUBLIC_BASE_URL` to it.
+Requirements: Workers Paid plan (Containers), R2 enabled, Docker (or a compatible builder) on the machine that runs `wrangler deploy`, because Wrangler builds this Dockerfile and pushes it to Cloudflare's registry.
 
-Why the old config failed: it ran `gunicorn app:app` (there is no `app.py` and gunicorn wasn't installed), pinned Python 3.10 (yt-dlp needs ≥3.11), and used `apt-get` in the build command, which Render's Python runtime does not allow.
+The Worker passes these variables when it starts the container: `APP_ENV=production`, `STORAGE_BACKEND=r2http`, `R2_GATEWAY_URL=http://media-r2.internal`, `PUBLIC_BASE_URL=https://api.mtrends.online`, `TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXY_HOPS=1`, `MAX_CONCURRENT_JOBS=1`, and the secrets `SIGNING_SECRET` and `INTERNAL_TOKEN` (Worker secrets, never in git).
 
 ## Option B — Any VPS with Docker (Hetzner, DigitalOcean, Contabo, …)
 
@@ -56,4 +51,4 @@ See **FRONTEND-INTEGRATION.md**.
 - **Backups**: none needed for media (temporary). `/data/jobs.sqlite3` holds only short-lived job state.
 
 ## Rollback
-Render: "Rollback" to the previous deploy. Docker: `git checkout <previous commit> && docker compose up -d --build`. The previous version's endpoints are still served by the legacy routes, so the old frontend keeps working either way.
+Cloudflare: `npx wrangler rollback` in `workers/media-api` (Flames-ui/meta-trends), or redeploy the previous image tag. Docker: `git checkout <previous commit> && docker compose up -d --build`. The previous version's endpoints are still served by the legacy routes, so the old frontend keeps working either way.

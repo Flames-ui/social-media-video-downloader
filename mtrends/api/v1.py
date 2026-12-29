@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import re
 import shutil
 import zipfile
 from dataclasses import asdict
@@ -225,8 +227,34 @@ async def analyze(body: AnalyzeRequest):
     return ok(data)
 
 
+_JOB_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def gateway_job_id(request: Request) -> Optional[str]:
+    """A job id chosen by the Cloudflare gateway (X-MTrends-Job-Id), honoured only with the shared INTERNAL_TOKEN.
+
+    The gateway uses it to make submission idempotent and to resubmit a URL download under the same id after a
+    container restart, so links and the frontend's job id stay valid. Browsers cannot reach the container directly.
+    """
+    s = get_settings()
+    jid = request.headers.get("x-mtrends-job-id", "")
+    tok = request.headers.get("x-mtrends-internal", "")
+    if not jid or not s.internal_token:
+        return None
+    if not hmac.compare_digest(tok.encode(), s.internal_token.encode()):
+        raise AppError("Not allowed.", code="forbidden", status_code=403)
+    if not _JOB_ID.fullmatch(jid):
+        raise InvalidParameter("Invalid job id.")
+    return jid
+
+
 @router.post("/media/download", status_code=202, summary="Start a download job", dependencies=[Depends(job_rate_limit)])
 async def download(body: DownloadRequestModel, request: Request, mgr: JobManager = Depends(get_manager)):
+    wanted = gateway_job_id(request)
+    if wanted:
+        existing = mgr.store.get(wanted)
+        if existing is not None:  # idempotent: the same id returns the job that already exists
+            return ok(job_view(existing, request), 202)
     url = await validate_public_url(body.url)
     adapter = registry.resolve(url)
     if body.mode == "audio" and not adapter.supports_audio:
@@ -247,7 +275,7 @@ async def download(body: DownloadRequestModel, request: Request, mgr: JobManager
         return {"title": res.title, "platform": adapter.id}
 
     job = mgr.submit("download", handler, client=client_ip(request), params={"url": url, "mode": body.mode, "quality": body.quality},
-                     meta={"platform": adapter.id})
+                     meta={"platform": adapter.id}, job_id=wanted)
     return ok(job_view(job, request), 202)
 
 

@@ -174,7 +174,8 @@ class JobManager:
 
     # ------------------------------------------------------------ submission
     def submit(self, kind: str, handler: Handler, *, client: Optional[str], params: dict,
-               meta: Optional[dict] = None, prepared_dir: Optional[Path] = None, require_output: bool = True) -> Job:
+               meta: Optional[dict] = None, prepared_dir: Optional[Path] = None, require_output: bool = True,
+               job_id: Optional[str] = None) -> Job:
         """Queue ``handler``. With require_output (the default for every API job) a handler that returns
         without registering a file is recorded as failed, never as succeeded."""
         s = self.settings
@@ -186,7 +187,7 @@ class JobManager:
             if prepared_dir:
                 shutil.rmtree(prepared_dir, ignore_errors=True)
             raise RateLimited("You already have several jobs running. Wait for them to finish.", code="too_many_active_jobs")
-        job_id = prepared_dir.name if prepared_dir else self.new_job_id()
+        job_id = prepared_dir.name if prepared_dir else (job_id or self.new_job_id())
         now = time.time()
         job = Job(id=job_id, kind=kind, status="queued", created_at=now, expires_at=now + s.job_ttl_seconds,
                   stage="queued", client=client, params=params, meta=meta or {})

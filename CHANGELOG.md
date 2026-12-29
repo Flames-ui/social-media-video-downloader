@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.3.0 — 2026-12-29 — Cloudflare Containers
+
+Runs on Cloudflare Containers behind the `mtrends-media-api` gateway Worker (code in Flames-ui/meta-trends, `workers/media-api/`). No API changes for browsers.
+
+### Added
+- `STORAGE_BACKEND=r2http`: job outputs go to R2 through the gateway Worker's R2 binding via an outbound intercept (`R2_GATEWAY_URL`). No R2 access keys exist. Files over 64 MiB use multipart parts of 32 MiB, under Cloudflare's 100 MiB per-request limit.
+- `INTERNAL_TOKEN` + `X-MTrends-Job-Id`: the gateway can assign the job id of `POST /api/v1/media/download`. The same id returns the existing job (idempotent), and after a container restart the gateway resubmits a lost download under the same id.
+- Tests: `tests/test_cloudflare.py`.
+
+### Changed
+- Docker image pinned to `linux/amd64` (required by Cloudflare Containers).
+- Removed `render.yaml`. Render is no longer a supported target; see DEPLOYMENT.md.
+
 ## 2.2.0 — 2026-12-29
 
 Backend completion and hardening. No breaking API changes: every 2.1.0 request and response field is unchanged; fields were only added.
