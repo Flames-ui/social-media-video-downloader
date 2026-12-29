@@ -199,8 +199,8 @@ def test_cancel_queued_job_is_immediate(tmp_path):
 
         async def slow(ctx):
             await gate.wait()
-        a = m.submit("t", slow, client="c", params={})
-        b = m.submit("t", slow, client="c", params={})
+        a = m.submit("t", slow, client="c", params={}, require_output=False)
+        b = m.submit("t", slow, client="c", params={}, require_output=False)
         await asyncio.sleep(0.05)
         assert m.get(b.id).status == "queued"
         assert m.cancel(b.id).status == "cancelled"
@@ -226,7 +226,7 @@ def test_heartbeat_keeps_long_silent_job_alive(tmp_path, monkeypatch):
 
         async def silent(ctx):
             await asyncio.sleep(0.4)  # no progress reports at all
-        j = m.submit("t", silent, client=None, params={})
+        j = m.submit("t", silent, client=None, params={}, require_output=False)
         await asyncio.sleep(0.25)
         hb = m.store.get(j.id).heartbeat_at
         assert time.time() - hb < 0.2  # refreshed by the worker, not by the handler
@@ -248,7 +248,7 @@ def test_expiry_counts_from_completion(tmp_path):
 
         async def quick(ctx):
             await asyncio.sleep(0.3)
-        j = m.submit("t", quick, client=None, params={})
+        j = m.submit("t", quick, client=None, params={}, require_output=False)
         await asyncio.sleep(0.5)
         done = m.get(j.id)
         assert done.status == "succeeded"
@@ -270,7 +270,7 @@ def test_running_job_is_never_expired_by_cleanup(tmp_path):
 
         async def slow(ctx):
             await gate.wait()
-        j = m.submit("t", slow, client=None, params={})
+        j = m.submit("t", slow, client=None, params={}, require_output=False)
         await asyncio.sleep(0.05)
         m.store.update(j.id, expires_at=time.time() - 10)
         assert m.cleanup_once() == 0
@@ -295,8 +295,8 @@ def test_shutdown_marks_unfinished_jobs(tmp_path):
             while True:
                 await ctx.progress(None, "working")
                 await asyncio.sleep(0.01)
-        a = m.submit("t", forever, client=None, params={})
-        b = m.submit("t", forever, client=None, params={})
+        a = m.submit("t", forever, client=None, params={}, require_output=False)
+        b = m.submit("t", forever, client=None, params={}, require_output=False)
         await asyncio.sleep(0.05)
         await m.shutdown(grace=1)
         m2 = JobManager(s, storage=LocalStorage(tmp_path / "storage"))

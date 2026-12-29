@@ -29,7 +29,7 @@ Every response carries an `X-Request-ID` header (send your own to correlate logs
 | 415 | `invalid_file` | Upload isn't a real media file of an allowed type. |
 | 429 | `rate_limited`, `too_many_active_jobs` | Slow down (`Retry-After` header set where known). |
 | 503 | `server_busy` | Queue full. Try again later. |
-| 500 | `processing_failed`, `internal_error` | FFmpeg failed (user-safe message) or an unexpected error (details only in server logs, by `request_id`). |
+| 500 | `processing_failed`, `invalid_output`, `internal_error` | FFmpeg failed (user-safe message) or an unexpected error (details only in server logs, by `request_id`). |
 
 Failure codes seen only inside a job's `error`: `processing_timeout`, `stalled`, `worker_restarted`, `worker_shutdown`, `cancelled`, `expired`.
 
@@ -45,7 +45,11 @@ The truthful capability registry. Use it to decide what the UI shows.
 Statuses: `supported_tested`, `supported_with_limitations`, `experimental`, `requires_authorized_authentication`, `official_api_only`, `unsupported`.
 
 ### `GET /api/v1/tools`
-Catalogue of processing tools with endpoint, accepted inputs and parameters, for building the frontend.
+Catalogue of the 22 tools for building the frontend. Each entry: `id, name, category, method, path, endpoint, input, async_job, outputs, options` (unchanged from 2.1) plus, since 2.2.0:
+- `status`: `implemented_tested` or `implemented_with_limitations` (then `limitations` says what)
+- `accepts`: input kinds (`video`, `audio`, `image`, `url`)
+- `content_type`: `multipart/form-data` or `application/json`
+- `fields[]`: `{name, type (file|files|string|number|integer|choice), required, default?, min?, max?, choices?, unit?, help?}` — the same parameters and ranges the server validates.
 
 ## Downloads
 
@@ -77,13 +81,13 @@ Returns a job (see below). Poll it.
 ```
 `progress` is **measured** (bytes or FFmpeg time). It is `null` when the total is unknown — show an indeterminate bar with `stage` then. Suggested polling: every 1–2 s (polling has its own rate-limit budget, `POLL_RATE_LIMIT_PER_MINUTE`). `status_url` and `download_url` are absolute URLs on the API origin. `expires_at` counts from when the job finished.
 
-On success, each `outputs[]` entry has `name, filename, mime, label, size_bytes, download_url, expires_at, token` and for media tools `media` (ffprobe of the output).
+On success, each `outputs[]` entry has `name, filename, mime, label, size_bytes, download_url, expires_at, token` and `media` (FFprobe of the output, for downloads and media tools). Every download is verified with FFprobe before it is offered; a platform that returns an empty file or a web page instead of media fails the job with `invalid_output`.
 
 ### `POST /api/v1/jobs/{job_id}/cancel`
 Cancels queued/running jobs (FFmpeg is killed). A queued job returns `status: cancelled` immediately; a running one returns `stage: cancelling` and turns `cancelled` within a moment. 409 `conflict` when already finished.
 
 ### `GET /api/v1/jobs/{job_id}/download?output=…&token=…`
-Signed, expiring link. Supports `Range` (resumable downloads, video seeking). Sent as an attachment with a clean filename; S3 storage redirects to a presigned URL.
+Signed, expiring link. Counts against the polling rate limit. Supports `Range` (resumable downloads, video seeking). Sent as an attachment with a clean filename; S3 storage redirects to a presigned URL.
 
 ## Processing tools (multipart/form-data) → 202 job
 
@@ -119,7 +123,7 @@ curl -F file=@talk.mp4 -F start=12.5 -F end=40 https://api.mtrends.online/api/v1
 
 ## Health
 
-- `GET /health` — liveness (`{"status":"ok","version":"2.0.0"}`), cheap.
+- `GET /health` — liveness (`{"status":"ok","version":"2.2.0"}`), cheap.
 - `GET /ready` — readiness: database, storage, FFmpeg, yt-dlp, disk space, cleanup loop. 503 if any fails.
 
 ## Legacy endpoints (kept for existing clients)

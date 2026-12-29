@@ -1,6 +1,6 @@
 """S3-compatible storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Wasabi...).
 
-Optional: install ``boto3`` and set STORAGE_BACKEND=s3. Downloads are served as
+Set STORAGE_BACKEND=s3 (boto3 is a pinned runtime dependency). Downloads are served as
 short-lived presigned URLs (HTTP 307 redirect), so large files never pass
 through the API process. Configure a bucket lifecycle rule to delete objects
 under S3_PREFIX after 1 day as a safety net for the cleanup loop.

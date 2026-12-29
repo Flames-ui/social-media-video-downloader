@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from ..config import Settings, get_settings
-from ..errors import AppError, Busy, Cancelled, Conflict, NotFound, ProcessingTimeout, RateLimited
+from ..errors import AppError, Busy, Cancelled, Conflict, NotFound, ProcessingFailed, ProcessingTimeout, RateLimited
 from ..storage import get_storage
 from ..storage.base import Storage
 from .store import ACTIVE, TERMINAL, Job, JobStore
@@ -55,6 +55,7 @@ class JobContext:
     manager: "JobManager"
     _last_write: float = 0.0
     outputs: list = field(default_factory=list)
+    pending: list = field(default_factory=list)  # (path, name, output dict) stored after the handler returns
 
     async def progress(self, fraction: Optional[float], stage: Optional[str] = None,
                        bytes_done: Optional[int] = None, bytes_total: Optional[int] = None) -> None:
@@ -87,9 +88,14 @@ class JobContext:
         return cb
 
     def add_output(self, path: Path, *, name: str, filename: str, mime: str, label: str, extra: Optional[dict] = None) -> dict:
-        size = self.manager.storage.put(self.job_id, path, name)
+        """Register a finished file. It is written to storage by the manager after the handler returns,
+        in a worker thread, so a slow S3 upload never blocks the event loop (and every other request)."""
+        size = path.stat().st_size
+        if size <= 0:
+            raise ProcessingFailed("Processing produced an empty file.", code="invalid_output")
         out = {"name": name, "filename": filename, "mime": mime, "label": label, "size_bytes": size, **(extra or {})}
         self.outputs.append(out)
+        self.pending.append((path, name, out))
         return out
 
 
@@ -168,7 +174,9 @@ class JobManager:
 
     # ------------------------------------------------------------ submission
     def submit(self, kind: str, handler: Handler, *, client: Optional[str], params: dict,
-               meta: Optional[dict] = None, prepared_dir: Optional[Path] = None) -> Job:
+               meta: Optional[dict] = None, prepared_dir: Optional[Path] = None, require_output: bool = True) -> Job:
+        """Queue ``handler``. With require_output (the default for every API job) a handler that returns
+        without registering a file is recorded as failed, never as succeeded."""
         s = self.settings
         if self.store.count_active() >= s.max_queued_jobs + s.max_concurrent_jobs:
             if prepared_dir:
@@ -186,7 +194,7 @@ class JobManager:
         work = prepared_dir or self.prepare_dir(job_id)
         ev = asyncio.Event()
         self._cancel[job_id] = ev
-        self._tasks[job_id] = asyncio.create_task(self._run(job_id, handler, work, ev), name=f"job-{job_id}")
+        self._tasks[job_id] = asyncio.create_task(self._run(job_id, handler, work, ev, require_output), name=f"job-{job_id}")
         return job
 
     @staticmethod
@@ -212,7 +220,7 @@ class JobManager:
         # Outputs stay available for JOB_TTL_SECONDS after the job finishes, not after it was created.
         self.store.update(job_id, finished_at=now, expires_at=now + self.settings.job_ttl_seconds, **fields)
 
-    async def _run(self, job_id: str, handler: Handler, work: Path, ev: asyncio.Event) -> None:
+    async def _run(self, job_id: str, handler: Handler, work: Path, ev: asyncio.Event, require_output: bool = True) -> None:
         hb: Optional[asyncio.Task] = None
         try:
             async with self._sem:
@@ -231,6 +239,13 @@ class JobManager:
                         raise ProcessingTimeout("The job took longer than the allowed time.")
                     if ev.is_set():
                         raise Cancelled("The job was cancelled.")
+                    if require_output and not ctx.outputs:
+                        raise ProcessingFailed("Processing finished without producing a file.", code="invalid_output")
+                    await ctx.stage("storing file")
+                    for path, name, out in ctx.pending:
+                        out["size_bytes"] = await asyncio.to_thread(self.storage.put, job_id, path, name)
+                        if ev.is_set():
+                            raise Cancelled("The job was cancelled.")
                     job = self.store.get(job_id)
                     merged = {**(job.meta if job else {}), **(meta or {})}
                     self._finish(job_id, status="succeeded", progress=1.0, stage="done", outputs=ctx.outputs,
@@ -238,7 +253,7 @@ class JobManager:
                 finally:
                     self._running -= 1
         except Cancelled:
-            self.storage.delete_job(job_id)
+            await asyncio.to_thread(self.storage.delete_job, job_id)
             if self._shutting_down:
                 self._finish(job_id, status="failed", stage=None, error_code="worker_shutdown",
                              error_message="The server shut down before this job finished. Please submit it again.")
@@ -246,7 +261,7 @@ class JobManager:
                 self._finish(job_id, status="cancelled", stage=None, error_code="cancelled",
                              error_message="The job was cancelled.")
         except AppError as exc:
-            self.storage.delete_job(job_id)
+            await asyncio.to_thread(self.storage.delete_job, job_id)
             self._finish(job_id, status="failed", stage=None, error_code=exc.code, error_message=exc.message)
         except asyncio.CancelledError:
             self.storage.delete_job(job_id)
@@ -255,7 +270,7 @@ class JobManager:
             raise
         except Exception:
             log.exception("job %s crashed", job_id)
-            self.storage.delete_job(job_id)
+            await asyncio.to_thread(self.storage.delete_job, job_id)
             self._finish(job_id, status="failed", stage=None, error_code="internal_error",
                          error_message="An unexpected error occurred while processing.")
         finally:

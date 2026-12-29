@@ -8,11 +8,15 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import ctypes.util
 import json
 import logging
 import os
 import resource
 import shutil
+import signal
+import sys
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -25,6 +29,33 @@ log = logging.getLogger("mtrends.ffmpeg")
 
 ProgressCb = Callable[[float], Awaitable[None] | None]
 
+# Demuxers FFmpeg may pick for an input. Without this list FFmpeg chooses the demuxer from the file's
+# content, so a crafted upload (e.g. one starting with the MPEG-TS sync byte 'G') could be routed to the
+# SDP/RTP, HLS, concat or other playlist demuxers, which open further URLs or local files. Only plain
+# container/codec demuxers are allowed; names match FFmpeg's (a list entry matches any alias of a
+# demuxer, so "mov" covers "mov,mp4,m4a,3gp,3g2,mj2" and "matroska" covers "matroska,webm").
+INPUT_DEMUXERS = ("mov", "matroska", "avi", "flv", "mpegts", "mpeg", "mpegvideo", "asf", "mp3", "aac", "ogg",
+                  "flac", "wav", "image2", "png_pipe", "jpeg_pipe", "gif", "webp_pipe", "bmp_pipe")
+# Inputs are always local files we wrote ourselves: no network or other protocols, ever.
+INPUT_GUARD = ["-protocol_whitelist", "file", "-format_whitelist", ",".join(INPUT_DEMUXERS)]
+
+
+def guard_inputs(args: list[str]) -> list[str]:
+    """Insert INPUT_GUARD before every ``-i`` so each input is restricted, whatever the caller built."""
+    out: list[str] = []
+    for i, tok in enumerate(args):
+        if tok == "-i" and (i == 0 or args[i - 1] != "-protocol_whitelist"):
+            out.extend(INPUT_GUARD)
+        out.append(tok)
+    return out
+
+
+_PR_SET_PDEATHSIG = 1
+try:  # resolved in the parent: the child must not import or look anything up
+    _prctl = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True).prctl if sys.platform.startswith("linux") else None
+except OSError:  # pragma: no cover - non-glibc platforms
+    _prctl = None
+
 
 def _limits(max_file_bytes: int, cpu_seconds: int):
     """preexec_fn for media subprocesses: lower priority, cap any single output file's size and CPU time.
@@ -32,6 +63,10 @@ def _limits(max_file_bytes: int, cpu_seconds: int):
     Only async-signal-safe calls (setrlimit/nice); no Python locks are taken.
     """
     def apply() -> None:  # pragma: no cover - runs in the child
+        # If the API process dies abruptly (OOM kill, kill -9), the kernel kills this child too instead of
+        # leaving an orphaned ffmpeg burning CPU on a job nobody can collect.
+        if _prctl is not None:
+            _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
         try:
             os.nice(5)
             resource.setrlimit(resource.RLIMIT_FSIZE, (max_file_bytes, max_file_bytes))
@@ -102,7 +137,7 @@ IMAGE_CODECS = {"png", "mjpeg", "gif", "webp", "bmp", "jpeg2000", "tiff"}
 
 async def probe(path: Path, timeout: float = 30) -> MediaInfo:
     s = get_settings()
-    cmd = [s.ffprobe_bin, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "--", str(path)]
+    cmd = [s.ffprobe_bin, "-v", "error", *INPUT_GUARD, "-print_format", "json", "-show_format", "-show_streams", "--", str(path)]
     proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                 preexec_fn=subprocess_limits(timeout))  # nosec B603 - argv list, no shell
     try:
@@ -179,7 +214,7 @@ async def run_ffmpeg(
     """Run ffmpeg with ``args`` (everything after the binary, minus progress flags)."""
     s = get_settings()
     timeout = timeout or s.job_timeout_seconds
-    cmd = [s.ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats", *args]
+    cmd = [s.ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats", *guard_inputs(args)]
     proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                 preexec_fn=subprocess_limits(timeout))  # nosec B603 - argv list, no shell
 

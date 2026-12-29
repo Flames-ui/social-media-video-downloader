@@ -20,7 +20,7 @@ _SIGNATURES: list[tuple[int, bytes, str]] = [
     (0, b"\xff\xf1", "audio"), (0, b"\xff\xf9", "audio"),  # AAC ADTS
     (0, b"FLV", "video"),
     (0, b"\x00\x00\x01\xba", "video"), (0, b"\x00\x00\x01\xb3", "video"),  # MPEG-PS
-    (0, b"\x47", "video"),          # MPEG-TS sync byte (confirmed by ffprobe)
+    (0, b"\x47", "mpegts"),         # MPEG-TS sync byte; must repeat every 188 bytes (checked below)
     (0, b"0&\xb2u\x8ef\xcf\x11", "video"),  # ASF / WMV
     (0, b"\x89PNG\r\n\x1a\n", "image"),
     (0, b"\xff\xd8\xff", "image"),
@@ -35,9 +35,17 @@ ALLOWED_EXTENSIONS = {
 }
 
 
+SNIFF_BYTES = 1024
+
+
 def sniff_family(head: bytes) -> str | None:
     for offset, sig, family in _SIGNATURES:
         if head[offset:offset + len(sig)] == sig:
+            if family == "mpegts":
+                # A lone 'G' is not evidence of a transport stream (any text starting with G matched).
+                if len(head) >= 377 and head[188] == 0x47 and head[376] == 0x47:
+                    return "video"
+                continue
             if family == "riff":
                 kind = head[8:12]
                 return {b"WAVE": "audio", b"AVI ": "video", b"WEBP": "image"}.get(kind)
@@ -47,7 +55,7 @@ def sniff_family(head: bytes) -> str | None:
 
 def check_signature(path: Path) -> str:
     with open(path, "rb") as fh:
-        head = fh.read(64)
+        head = fh.read(SNIFF_BYTES)
     family = sniff_family(head)
     if family is None:
         raise InvalidFile("The file is not a recognised audio, video or image format.")

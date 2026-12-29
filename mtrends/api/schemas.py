@@ -16,11 +16,13 @@ class ErrorBody(BaseModel):
 class ErrorResponse(BaseModel):
     success: Literal[False] = False
     error: ErrorBody
+    request_id: Optional[str] = None
 
 
 class Envelope(BaseModel):
     success: Literal[True] = True
     data: Any
+    request_id: Optional[str] = None
 
 
 class AnalyzeRequest(BaseModel):

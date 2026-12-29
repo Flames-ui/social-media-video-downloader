@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .config import get_settings
+from .context import request_id_var
 from .errors import AppError
 from .jobs.manager import JobManager
 
@@ -30,8 +31,9 @@ def _error(status: int, code: str, message: str, request: Request, details: dict
     headers = {}
     if details and "retry_after" in details:
         headers["Retry-After"] = str(details["retry_after"])
-    return JSONResponse({"success": False, "error": {"code": code, "message": message, "request_id": rid, "details": details or {}}},
-                        status_code=status, headers=headers)
+    # request_id is top-level (documented envelope) and also kept inside "error" for clients built on 2.1.
+    return JSONResponse({"success": False, "error": {"code": code, "message": message, "request_id": rid, "details": details or {}},
+                         "request_id": rid}, status_code=status, headers=headers)
 
 
 class BodySizeLimit:
@@ -86,7 +88,7 @@ class BodySizeLimit:
     async def _reject(self, scope, send):
         import json
         body = json.dumps({"success": False, "error": {"code": "too_large", "message": self.message,
-                                                       "request_id": None, "details": {}}}).encode()
+                                                       "request_id": None, "details": {}}, "request_id": None}).encode()
         await send({"type": "http.response.start", "status": 413,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
                                 (b"connection", b"close")]})
@@ -151,8 +153,12 @@ def create_app() -> FastAPI:
         rid = request.headers.get("x-request-id", "")
         rid = rid if rid.isalnum() and len(rid) <= 64 else secrets.token_hex(8)
         request.state.request_id = rid
+        token = request_id_var.set(rid)
         start = time.perf_counter()
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        finally:
+            request_id_var.reset(token)
         response.headers["X-Request-ID"] = rid
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

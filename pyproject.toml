@@ -1,6 +1,6 @@
 [project]
 name = "mtrends-media-tools"
-version = "2.1.0"
+version = "2.2.0"
 description = "MTrends Media Tools backend: secure multi-platform media download, conversion and processing API (FastAPI + yt-dlp + FFmpeg)."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -11,11 +11,11 @@ dependencies = [
     "yt-dlp[default]==2026.12.12",
     "httpx==0.29.0",
     "python-multipart==0.0.37",
+    "boto3==1.45.9",
 ]
 
 [project.optional-dependencies]
-s3 = ["boto3>=1.35"]
-dev = ["pytest>=8", "pip-audit>=2.7", "bandit>=1.7"]
+dev = ["pytest>=8", "pip-audit>=2.7", "bandit>=1.7", "moto[server]>=5.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -17,7 +17,7 @@ import httpx
 from ..config import get_settings
 from ..errors import Cancelled, InvalidParameter, MediaUnavailable, TooLarge, UnsupportedPlatform
 from ..media.operations import MIME
-from ..security.files import clean_title, sniff_family
+from ..security.files import SNIFF_BYTES, clean_title, sniff_family
 from ..security.urls import safe_get_text, safe_stream
 from .base import DownloadRequest, DownloadResult, MediaMetadata, PlatformAdapter, ProgressCb, SupportStatus
 
@@ -45,16 +45,18 @@ async def stream_to_file(url: str, dest_stem: Path, *, on_progress: Optional[Pro
             ext = {"video": "mp4", "audio": "mp3", "image": "jpg"}.get(expect[0], "bin")
         tmp = dest_stem.with_suffix(".part")
         total = 0
-        first = b""
+        head = b""
+        sniffed = False
         with open(tmp, "wb") as fh:
             async for chunk in resp.aiter_bytes(256 * 1024):
                 if cancel_event is not None and cancel_event.is_set():
                     raise Cancelled("The job was cancelled.")
-                if not first:
-                    first = chunk[:64]
-                    fam = sniff_family(first)
-                    if fam not in expect:
-                        raise MediaUnavailable("The link did not return a media file.")
+                if not sniffed:
+                    head += chunk[:SNIFF_BYTES]
+                    if len(head) >= SNIFF_BYTES:
+                        sniffed = True
+                        if sniff_family(head) not in expect:
+                            raise MediaUnavailable("The link did not return a media file.")
                 total += len(chunk)
                 if total > max_bytes:
                     raise TooLarge("The media is larger than the allowed download size.")
@@ -65,6 +67,8 @@ async def stream_to_file(url: str, dest_stem: Path, *, on_progress: Optional[Pro
                         await r
         if total == 0:
             raise MediaUnavailable("The media server returned an empty file.")
+        if not sniffed and sniff_family(head) not in expect:  # file shorter than SNIFF_BYTES
+            raise MediaUnavailable("The link did not return a media file.")
         final = dest_stem.with_suffix("." + ext)
         tmp.rename(final)
         return final, ext

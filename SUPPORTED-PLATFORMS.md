@@ -28,3 +28,14 @@ The API exposes the same data at `GET /api/v1/platforms`.
 - Show download buttons for `supported_tested` and `supported_with_limitations` (with the note).
 - Show `experimental` behind a "beta" label, or hide.
 - For `requires_authorized_authentication`, `official_api_only` and `unsupported`, show the note — never a working-looking button.
+
+## Monitoring without GitHub Actions
+Platforms break without warning, so re-check them on a schedule. Any machine with Python and FFmpeg works (a cheap VPS cron, or a Render Cron Job built from this repo):
+
+```bash
+# daily at 06:00: update yt-dlp in a scratch venv, run the live suite, ping a dead-man's switch only on success
+0 6 * * * cd /opt/mtrends && . venv/bin/activate && pip install -q -U yt-dlp && \
+  MTRENDS_LIVE=1 pytest tests/live -q > /var/log/mtrends-live.log 2>&1 && curl -fsS "$HEALTHCHECKS_URL" >/dev/null
+```
+
+`HEALTHCHECKS_URL` is a check URL from Healthchecks (BSD-3, hosted or self-hosted): when the run fails or stops reporting, you are alerted. Point an uptime monitor (e.g. Uptime Kuma, MIT) at `https://<api>/ready` for the service itself. When a platform fails twice in a row, change its status in `mtrends/platforms/registry.py`; when a newer yt-dlp fixes it, bump the pin in `requirements.txt` and redeploy.

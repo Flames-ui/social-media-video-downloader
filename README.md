@@ -11,6 +11,9 @@ Built on **FastAPI**, **yt-dlp** and **FFmpeg**. No paid APIs. One Docker contai
 | Platforms (tested status) | [SUPPORTED-PLATFORMS.md](SUPPORTED-PLATFORMS.md) |
 | Run it in production | [DEPLOYMENT.md](DEPLOYMENT.md) · [ENVIRONMENT.md](ENVIRONMENT.md) |
 | Security model | [SECURITY.md](SECURITY.md) |
+| Security audit (2.2.0) | [SECURITY-AUDIT.md](SECURITY-AUDIT.md) |
+| Production verification (2.2.0) | [PRODUCTION-VERIFICATION-REPORT.md](PRODUCTION-VERIFICATION-REPORT.md) |
+| Open-source research | [OPEN-SOURCE-RESEARCH.md](OPEN-SOURCE-RESEARCH.md) |
 | Tests | [TESTING.md](TESTING.md) |
 | When things break | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | Audit, research and report | [ENGINEERING-REPORT.md](ENGINEERING-REPORT.md) |

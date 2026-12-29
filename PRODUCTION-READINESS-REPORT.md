@@ -1,3 +1,5 @@
+> Historical report for 2.1.0. The current release is verified in [PRODUCTION-VERIFICATION-REPORT.md](PRODUCTION-VERIFICATION-REPORT.md) (2.2.0).
+
 # Production readiness report — MTrends Media Tools 2.1.0
 
 Date: 2026-12-29 · Repository: `Flames-ui/social-media-video-downloader`, branch `main` · Starting commit: `30be814` ("MTrends Media Tools 2.0: secure modular media engine"). The commit that adds this file is the 2.1.0 release.

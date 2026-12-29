@@ -24,6 +24,7 @@ from starlette.background import BackgroundTask
 
 from ..config import get_settings
 from ..errors import AppError
+from ..media.verify import verify_download
 from ..platforms.base import DownloadRequest
 from ..platforms.registry import registry
 from ..security.files import clean_title
@@ -191,6 +192,11 @@ async def download_video(request: Request, url: str = Query(..., max_length=2048
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
+    try:
+        await verify_download(res.path, req.mode)
+    except AppError as exc:
+        shutil.rmtree(work, ignore_errors=True)
+        raise _http(exc)
     filename = f"{clean_title(res.title, 50)}.{res.ext}"
     return FileResponse(res.path, media_type=res.mime, headers={"Content-Disposition": content_disposition(filename)},
                         background=BackgroundTask(shutil.rmtree, work, True))
@@ -287,4 +293,4 @@ async def download_video_file(uid: str, request: Request, token: Optional[str] =
     s = get_settings()
     if not token or not (verify_token(s.signing_secret, uid, "media.mp4", token) or verify_token(s.signing_secret, uid, out["name"], token)):
         raise HTTPException(status_code=404, detail="Video not found")
-    return get_storage().response(uid, out["name"], filename=out["filename"], mime=out["mime"])
+    return await asyncio.to_thread(get_storage().response, uid, out["name"], filename=out["filename"], mime=out["mime"])

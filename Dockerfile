@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
-# MTrends Media Tools API — production image (Debian slim + FFmpeg + Python 3.12)
-FROM python:3.12-slim-bookworm AS base
+# MTrends Media Tools API — production image (Debian 13 slim + FFmpeg 7.1 + Python 3.12)
+# Debian 13 (trixie, current stable) ships FFmpeg 7.1. The previous base, Debian 12 (bookworm, now
+# oldstable), ships FFmpeg 5.1, older than the FFmpeg 7+ the engine and its tests target.
+FROM python:3.12-slim-trixie AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -10,7 +12,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/data \
     PORT=8000
 
-# FFmpeg/FFprobe from Debian (LGPL/GPL build; see SECURITY.md for patching guidance).
+# FFmpeg/FFprobe from Debian (GPL build with libx264; see OPEN-SOURCE-RESEARCH.md for licence notes
+# and SECURITY.md for patching guidance: rebuild the image regularly to pick up Debian security fixes).
 # deno is optional JS runtime used by yt-dlp for some YouTube formats; not installed here
 # to keep the image small — see TROUBLESHOOTING.md if YouTube formats go missing.
 RUN apt-get update \
@@ -19,7 +22,9 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install -r requirements.txt \
+ && ffmpeg -hide_banner -version | head -1 \
+ && python -c "import yt_dlp, boto3, fastapi; print('python deps ok')"
 
 COPY mtrends ./mtrends
 COPY main.py whatsapp_processor.py pingtop_handler.py ./

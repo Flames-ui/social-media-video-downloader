@@ -15,7 +15,7 @@ Show `error.message` to users (it is written for them). Log `request_id` with bu
 
 ## 3. What to show
 - `GET /platforms` → render download tools only for platforms whose `status` is `supported_tested` or `supported_with_limitations` (show `notes` for the latter). Hide `unsupported` / `official_api_only`; for `requires_authorized_authentication` show `auth_note`.
-- `GET /tools` → tool catalogue: `id, name, category, method, path, input, outputs, options, async_job`. Use `options` to build forms; the server validates the same ranges and answers 422 `invalid_parameter` with a readable message.
+- `GET /tools` → tool catalogue: `id, name, category, method, path, input, outputs, options, async_job`, plus `status, limitations, accepts, content_type, fields[]` (2.2.0). Build forms from `fields` (type, required, default, min/max, choices); show `limitations` when `status` is `implemented_with_limitations`; the server validates the same ranges and answers 422 `invalid_parameter` with a readable message.
 
 ## 4. Download flow
 ```ts
@@ -50,10 +50,10 @@ async function poll(statusUrl: string) {
 ```
 - Poll every 1–2 s. Polling has its own limit (240/min/IP), separate from other requests.
 - Cancel: `POST /jobs/{id}/cancel`. A queued job is cancelled immediately; a running one shows `stage: "cancelling"` first.
-- On `failed`, show `error.message`. `worker_restarted` / `worker_shutdown` mean "please try again".
+- On `failed`, show `error.message`. `worker_restarted` / `worker_shutdown` mean "please try again"; `invalid_output` means the platform or file gave us nothing usable.
 
 ## 7. Delivering files
-- `outputs[]`: `name, filename, mime, label, size_bytes, download_url, expires_at, token` (+ `media` info for tools).
+- `outputs[]`: `name, filename, mime, label, size_bytes, download_url, expires_at, token` (+ `media`: duration, dimensions, streams — downloads included since 2.2.0).
 - `download_url` is absolute and signed; use it in `<a href download>` or `<video src>` (HTTP Range supported). With S3 it redirects to a presigned URL.
 - Files are deleted `JOB_TTL_SECONDS` (1 h default) after the job finished — show `expires_at`.
 - To chain tools, pass `source_job_id`, `source_output` (= `name`) and `source_token` (= `token`).

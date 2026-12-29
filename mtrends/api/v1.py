@@ -1,6 +1,7 @@
 """Versioned public API: /api/v1/..."""
 from __future__ import annotations
 
+import asyncio
 import shutil
 import zipfile
 from dataclasses import asdict
@@ -11,10 +12,12 @@ from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from ..config import get_settings
+from ..context import current_request_id
 from ..errors import AppError, InvalidParameter, NotFound
 from ..jobs.manager import JobContext, JobManager
 from ..media import operations as ops
 from ..media.ffmpeg import MediaInfo
+from ..media.verify import verify_download
 from ..platforms.base import DownloadRequest
 from ..platforms.registry import registry
 from ..security.files import clean_title
@@ -34,56 +37,137 @@ router = APIRouter(prefix="/api/v1", responses={400: {"model": ErrorResponse}, 4
 
 
 def ok(data, status: int = 200) -> JSONResponse:
-    return JSONResponse({"success": True, "data": data}, status_code=status)
+    return JSONResponse({"success": True, "data": data, "request_id": current_request_id()}, status_code=status)
 
 
 # ------------------------------------------------------------------ catalog
 
-def _t(id, name, category, method, path, input, outputs, options, endpoint=None, sync=False):
+def _f(name, type, *, required=False, default=None, enum=None, min=None, max=None, unit=None, help=None):
+    """One form field the frontend can render without hardcoding: types are string, integer, number, file, files."""
+    d = {"name": name, "type": type, "required": required}
+    for k, v in (("default", default), ("enum", enum), ("min", min), ("max", max), ("unit", unit), ("help", help)):
+        if v is not None:
+            d[k] = v
+    return d
+
+
+AUDIO_FMT_ENUM = ["mp3", "aac", "m4a", "wav", "flac", "ogg", "opus"]
+BITRATE_ENUM = [64, 96, 128, 160, 192, 256, 320]
+IMAGE_FMT_ENUM = ["jpg", "png", "webp"]
+# Input source for tools that accept one file: an upload, or the signed output of an earlier job (chaining).
+SOURCE_FIELDS = [
+    _f("file", "file", help="Upload. Omit when chaining from an earlier job."),
+    _f("source_job_id", "string", help="Chain: job_id of a finished job."),
+    _f("source_output", "string", help="Chain: outputs[].name of that job."),
+    _f("source_token", "string", help="Chain: outputs[].token of that output."),
+]
+# Every tool below has an automated test that runs it on a real file and checks the result with ffprobe
+# (tests/test_tools.py, tests/test_hardening.py). Status values: implemented_tested,
+# implemented_with_limitations, experimental, unsupported.
+TESTED, LIMITED = "implemented_tested", "implemented_with_limitations"
+
+
+def _t(id, name, category, method, path, input, outputs, options, endpoint=None, sync=False, fields=None, status=TESTED,
+       limitations=None, accepts=None, source=True):
     return {"id": id, "name": name, "category": category, "method": method, "path": path,
             "endpoint": endpoint or f"{method} {path}", "input": input, "async_job": not sync,
-            "outputs": outputs, "options": options}
+            "outputs": outputs, "options": options, "status": status, "limitations": limitations,
+            "accepts": accepts or [], "content_type": "application/json" if not source else "multipart/form-data",
+            "fields": [*(SOURCE_FIELDS if source else []), *(fields or [])]}
 
 
 _SRC = "file (multipart) or source_job_id+source_output+source_token"
+_V, _A, _I = ["video"], ["video", "audio"], ["image"]
+_QUALITY = ["best", "2160", "1440", "1080", "720", "480", "360", "240"]
 TOOLS = [
     _t("video-downloader", "Video Downloader", "download", "POST", "/api/v1/media/download", "url", ["video"],
-       {"mode": "video", "quality": "best|2160|1440|1080|720|480|360|240", "format_id": "from /media/analyze"}),
+       {"mode": "video", "quality": "best|2160|1440|1080|720|480|360|240", "format_id": "from /media/analyze"}, source=False,
+       fields=[_f("url", "string", required=True), _f("mode", "string", default="video", enum=["video"]),
+               _f("quality", "string", default="best", enum=_QUALITY),
+               _f("format_id", "string", help="Optional: a formats[].format_id from /media/analyze")],
+       limitations="Depends on the platform; see GET /api/v1/platforms for each platform's status."),
     _t("video-to-mp3", "Video to MP3", "download", "POST", "/api/v1/media/download", "url|file", ["audio"],
-       {"mode": "audio", "audio_format": "mp3|m4a|opus|wav|flac"},
-       endpoint="POST /api/v1/media/download (mode=audio) or POST /api/v1/tools/audio-extract"),
+       {"mode": "audio", "audio_format": "mp3|m4a|opus|wav|flac"}, source=False,
+       endpoint="POST /api/v1/media/download (mode=audio) or POST /api/v1/tools/audio-extract",
+       fields=[_f("url", "string", required=True), _f("mode", "string", default="audio", enum=["audio"]),
+               _f("audio_format", "string", default="mp3", enum=["mp3", "m4a", "opus", "wav", "flac"])],
+       limitations="For uploaded files use the audio-extractor tool."),
     _t("thumbnail-downloader", "Thumbnail Downloader", "download", "POST", "/api/v1/media/download", "url", ["image"],
-       {"mode": "thumbnail"}, endpoint="POST /api/v1/media/download (mode=thumbnail)"),
-    _t("video-converter", "Video Converter", "video", "POST", "/api/v1/tools/convert", _SRC, ["video"], {"format": "mp4|webm|mov|mkv"}),
+       {"mode": "thumbnail"}, endpoint="POST /api/v1/media/download (mode=thumbnail)", source=False,
+       fields=[_f("url", "string", required=True), _f("mode", "string", default="thumbnail", enum=["thumbnail"])],
+       limitations="Only platforms that publish a thumbnail; direct media links have none."),
+    _t("video-converter", "Video Converter", "video", "POST", "/api/v1/tools/convert", _SRC, ["video"], {"format": "mp4|webm|mov|mkv"},
+       accepts=_V, fields=[_f("format", "string", required=True, enum=["mp4", "webm", "mov", "mkv"])]),
     _t("video-compressor", "Video Compressor", "video", "POST", "/api/v1/tools/compress", _SRC, ["video"],
-       {"quality": "high|medium|low", "target_mb": "1-2000", "max_height": "240|360|480|540|720|1080"}),
-    _t("video-trimmer", "Video Trimmer", "video", "POST", "/api/v1/tools/trim", _SRC, ["video"], {"start": "seconds", "end": "seconds"}),
-    _t("video-cropper", "Video Cropper", "video", "POST", "/api/v1/tools/crop", _SRC, ["video"], {"x": "px", "y": "px", "width": "px>=16", "height": "px>=16"}),
-    _t("video-resizer", "Video Resizer", "video", "POST", "/api/v1/tools/resize", _SRC, ["video"], {"width": "16-7680", "height": "16-7680"}),
-    _t("video-rotator", "Video Rotator", "video", "POST", "/api/v1/tools/rotate", _SRC, ["video"], {"degrees": "90|180|270"}),
+       {"quality": "high|medium|low", "target_mb": "1-2000", "max_height": "240|360|480|540|720|1080"}, accepts=_V,
+       fields=[_f("quality", "string", default="medium", enum=["high", "medium", "low"]),
+               _f("target_mb", "number", min=1, max=2000, unit="MB", help="Overrides quality; output is MP4."),
+               _f("max_height", "integer", enum=[240, 360, 480, 540, 720, 1080], unit="px")],
+       limitations="target_mb is approximate (two-pass encoding is not used); output is always H.264 MP4."),
+    _t("video-trimmer", "Video Trimmer", "video", "POST", "/api/v1/tools/trim", _SRC, ["video"], {"start": "seconds", "end": "seconds"},
+       accepts=_A, fields=[_f("start", "number", default=0, min=0, unit="s"), _f("end", "number", min=0, unit="s")]),
+    _t("video-cropper", "Video Cropper", "video", "POST", "/api/v1/tools/crop", _SRC, ["video"], {"x": "px", "y": "px", "width": "px>=16", "height": "px>=16"},
+       accepts=_V, fields=[_f("x", "integer", required=True, min=0, unit="px"), _f("y", "integer", required=True, min=0, unit="px"),
+                           _f("width", "integer", required=True, min=16, unit="px"), _f("height", "integer", required=True, min=16, unit="px")]),
+    _t("video-resizer", "Video Resizer", "video", "POST", "/api/v1/tools/resize", _SRC, ["video"], {"width": "16-7680", "height": "16-7680"},
+       accepts=_V, fields=[_f("width", "integer", min=16, max=7680, unit="px"), _f("height", "integer", min=16, max=7680, unit="px")],
+       limitations="Give width, height or both; the other side keeps the aspect ratio."),
+    _t("video-rotator", "Video Rotator", "video", "POST", "/api/v1/tools/rotate", _SRC, ["video"], {"degrees": "90|180|270"},
+       accepts=_V, fields=[_f("degrees", "integer", required=True, enum=[90, 180, 270], unit="° clockwise")]),
     _t("video-merger", "Video Merger", "video", "POST", "/api/v1/tools/merge", "files (2..MAX_MERGE_INPUTS)", ["video"], {"kind": "video"},
-       endpoint="POST /api/v1/tools/merge (kind=video)"),
-    _t("video-splitter", "Video Splitter", "video", "POST", "/api/v1/tools/split", _SRC, ["zip"], {"clip_seconds": "5-600"}),
+       endpoint="POST /api/v1/tools/merge (kind=video)", source=False, accepts=_V,
+       fields=[_f("files", "files", required=True, help="2 to limits.max_merge_inputs files, in order"),
+               _f("kind", "string", default="video", enum=["video"])],
+       limitations="Uploads only (no chaining). Clips are scaled/padded to the first clip's size at 30 fps."),
+    _t("video-splitter", "Video Splitter", "video", "POST", "/api/v1/tools/split", _SRC, ["zip"], {"clip_seconds": "5-600"},
+       accepts=_V, fields=[_f("clip_seconds", "integer", default=30, min=5, max=600, unit="s")]),
     _t("gif-maker", "Video to GIF", "video", "POST", "/api/v1/tools/gif", _SRC, ["image"],
-       {"start": "seconds", "duration": "0.5-30", "fps": "1-30", "width": "64-1280"}),
+       {"start": "seconds", "duration": "0.5-30", "fps": "1-30", "width": "64-1280"}, accepts=_V,
+       fields=[_f("start", "number", default=0, min=0, unit="s"), _f("duration", "number", default=5, min=0.5, max=30, unit="s"),
+               _f("fps", "integer", default=12, min=1, max=30), _f("width", "integer", default=480, min=64, max=1280, unit="px")]),
     _t("frame-extractor", "Frame Extractor", "video", "POST", "/api/v1/tools/frames", _SRC, ["zip"],
-       {"every_seconds": "0.1-3600", "max_frames": "1-200", "format": "jpg|png|webp"}),
+       {"every_seconds": "0.1-3600", "max_frames": "1-200", "format": "jpg|png|webp"}, accepts=_V,
+       fields=[_f("every_seconds", "number", default=1, min=0.1, max=3600, unit="s"),
+               _f("max_frames", "integer", default=30, min=1, max=200), _f("format", "string", default="jpg", enum=IMAGE_FMT_ENUM)]),
     _t("thumbnail-maker", "Thumbnail Generator", "video", "POST", "/api/v1/tools/thumbnail", _SRC, ["image"],
-       {"at": "seconds", "format": "jpg|png|webp", "width": "px"}),
-    _t("whatsapp-video", "WhatsApp Video Pack", "video", "POST", "/api/v1/tools/whatsapp", _SRC, ["video", "zip", "audio"], {}),
+       {"at": "seconds", "format": "jpg|png|webp", "width": "px"}, accepts=_V,
+       fields=[_f("at", "number", min=0, unit="s", help="Default: 1 s, or the middle of shorter videos"),
+               _f("format", "string", default="jpg", enum=IMAGE_FMT_ENUM), _f("width", "integer", min=16, max=7680, unit="px")]),
+    _t("whatsapp-video", "WhatsApp Video Pack", "video", "POST", "/api/v1/tools/whatsapp", _SRC, ["video", "zip", "audio"], {},
+       accepts=_V, status=LIMITED,
+       limitations="Targets 15 MB at up to 720p; very long videos can still exceed 16 MB (outputs[].under_16mb says so). "
+                   "Status clips are only made for videos longer than 30 s."),
     _t("audio-extractor", "Audio Extractor", "audio", "POST", "/api/v1/tools/audio-extract", _SRC, ["audio"],
-       {"format": "mp3|aac|m4a|wav|flac|ogg|opus", "bitrate": "64|96|128|160|192|256|320"}),
+       {"format": "mp3|aac|m4a|wav|flac|ogg|opus", "bitrate": "64|96|128|160|192|256|320"}, accepts=_A,
+       fields=[_f("format", "string", default="mp3", enum=AUDIO_FMT_ENUM),
+               _f("bitrate", "integer", enum=BITRATE_ENUM, unit="kbps", help="Lossy formats only")]),
     _t("audio-converter", "Audio Converter (MP3/WAV/AAC/FLAC)", "audio", "POST", "/api/v1/tools/convert", _SRC, ["audio"],
        {"format": "mp3|aac|m4a|wav|flac|ogg|opus", "bitrate": "64|96|128|160|192|256|320"},
-       endpoint="POST /api/v1/tools/convert (format=mp3|wav|aac|flac|...)"),
-    _t("audio-trimmer", "Audio Trimmer", "audio", "POST", "/api/v1/tools/trim", _SRC, ["audio"], {"start": "seconds", "end": "seconds"}),
+       endpoint="POST /api/v1/tools/convert (format=mp3|wav|aac|flac|...)", accepts=_A,
+       fields=[_f("format", "string", required=True, enum=AUDIO_FMT_ENUM),
+               _f("bitrate", "integer", enum=BITRATE_ENUM, unit="kbps", help="Lossy formats only")]),
+    _t("audio-trimmer", "Audio Trimmer", "audio", "POST", "/api/v1/tools/trim", _SRC, ["audio"], {"start": "seconds", "end": "seconds"},
+       accepts=_A, fields=[_f("start", "number", default=0, min=0, unit="s"), _f("end", "number", min=0, unit="s")]),
     _t("audio-merger", "Audio Merger", "audio", "POST", "/api/v1/tools/merge", "files (2..MAX_MERGE_INPUTS)", ["audio"],
-       {"kind": "audio", "format": "mp3|aac|m4a|wav|flac|ogg|opus"}, endpoint="POST /api/v1/tools/merge (kind=audio)"),
+       {"kind": "audio", "format": "mp3|aac|m4a|wav|flac|ogg|opus"}, endpoint="POST /api/v1/tools/merge (kind=audio)",
+       source=False, accepts=_A,
+       fields=[_f("files", "files", required=True, help="2 to limits.max_merge_inputs files, in order"),
+               _f("kind", "string", default="audio", enum=["audio"]), _f("format", "string", default="mp3", enum=AUDIO_FMT_ENUM),
+               _f("bitrate", "integer", enum=BITRATE_ENUM, unit="kbps")],
+       limitations="Uploads only (no chaining); output is resampled to 44.1 kHz stereo."),
     _t("audio-normalizer", "Audio Normalizer", "audio", "POST", "/api/v1/tools/normalize", _SRC, ["audio"],
-       {"format": "mp3|aac|m4a|wav|flac|ogg|opus", "target_lufs": "-30..-5"}),
+       {"format": "mp3|aac|m4a|wav|flac|ogg|opus", "target_lufs": "-30..-5"}, accepts=_A,
+       fields=[_f("format", "string", default="mp3", enum=AUDIO_FMT_ENUM),
+               _f("target_lufs", "number", default=-14, min=-30, max=-5, unit="LUFS")],
+       limitations="Single-pass EBU R128 loudnorm: accurate to about ±1 LU."),
     _t("image-converter", "Image Converter / Resizer / Compressor", "image", "POST", "/api/v1/tools/image", _SRC, ["image"],
-       {"format": "jpg|png|webp", "width": "1-10000", "height": "1-10000", "quality": "1-100"}),
-    _t("media-inspector", "Media Inspector (video, audio, image)", "inspect", "POST", "/api/v1/tools/inspect", _SRC, ["json"], {}, sync=True),
+       {"format": "jpg|png|webp", "width": "1-10000", "height": "1-10000", "quality": "1-100"}, accepts=_I,
+       fields=[_f("format", "string", default="jpg", enum=IMAGE_FMT_ENUM),
+               _f("width", "integer", min=1, max=10000, unit="px"), _f("height", "integer", min=1, max=10000, unit="px"),
+               _f("quality", "integer", min=1, max=100, help="Lower = smaller file")],
+       limitations="Inputs: PNG, JPEG, GIF (first frame), WebP, BMP. Outputs: JPG, PNG, WebP."),
+    _t("media-inspector", "Media Inspector (video, audio, image)", "inspect", "POST", "/api/v1/tools/inspect", _SRC, ["json"], {},
+       sync=True, accepts=["video", "audio", "image"]),
 ]
 
 
@@ -154,10 +238,12 @@ async def download(body: DownloadRequestModel, request: Request, mgr: JobManager
     async def handler(ctx: JobContext):
         await ctx.stage("fetching media information")
         res = await adapter.download(req, ctx.work_dir, on_progress=ctx.progress, cancel_event=ctx.cancel_event)
-        await ctx.stage("storing file")
+        await ctx.stage("verifying file")
+        info = await verify_download(res.path, body.mode)
         name = f"{'thumbnail' if body.mode == 'thumbnail' else 'media'}.{res.ext}"
         label = {"audio": f"Audio ({res.ext.upper()})", "thumbnail": "Thumbnail"}.get(body.mode, f"Video ({res.ext.upper()})")
-        ctx.add_output(res.path, name=name, filename=f"{clean_title(res.title)}.{res.ext}", mime=res.mime, label=label)
+        ctx.add_output(res.path, name=name, filename=f"{clean_title(res.title)}.{res.ext}", mime=res.mime, label=label,
+                       extra={"media": info.to_dict()} if info else None)
         return {"title": res.title, "platform": adapter.id}
 
     job = mgr.submit("download", handler, client=client_ip(request), params={"url": url, "mode": body.mode, "quality": body.quality},
@@ -177,7 +263,8 @@ async def job_cancel(job_id: str, request: Request, mgr: JobManager = Depends(ge
     return ok(job_view(mgr.cancel(job_id), request))
 
 
-@router.get("/jobs/{job_id}/download", summary="Download a job output (signed link; supports HTTP Range)")
+@router.get("/jobs/{job_id}/download", summary="Download a job output (signed link; supports HTTP Range)",
+            dependencies=[Depends(poll_rate_limit)])
 async def job_download(job_id: str, token: str = Query(..., max_length=200), output: Optional[str] = Query(None, max_length=128),
                        mgr: JobManager = Depends(get_manager)):
     job = mgr.get(job_id)
@@ -186,7 +273,8 @@ async def job_download(job_id: str, token: str = Query(..., max_length=200), out
     out = next((o for o in job.outputs if o["name"] == (output or job.outputs[0]["name"])), None)
     if out is None or not verify_token(get_settings().signing_secret, job_id, out["name"], token):
         raise NotFound("This download link is invalid or has expired.")
-    return get_storage().response(job_id, out["name"], filename=out["filename"], mime=out["mime"])
+    # S3 does a HEAD request and presigns; keep that network I/O off the event loop.
+    return await asyncio.to_thread(get_storage().response, job_id, out["name"], filename=out["filename"], mime=out["mime"])
 
 
 # ------------------------------------------------------------------ tools helpers

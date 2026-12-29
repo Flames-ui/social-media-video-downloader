@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.2.0 — 2026-12-29
+
+Backend completion and hardening. No breaking API changes: every 2.1.0 request and response field is unchanged; fields were only added.
+
+### Security
+- FFmpeg/FFprobe inputs restricted to local files and an allowlist of container/image demuxers (`-protocol_whitelist file -format_whitelist …`). Untrusted uploads can no longer reach network-capable demuxers such as SDP or HLS.
+- MPEG-TS detection requires three sync bytes (0, 188, 376); a lone leading `G` is no longer accepted as video.
+- FFmpeg is killed by the kernel if the API process dies (`PR_SET_PDEATHSIG`), so no orphaned encodes after a crash or OOM kill.
+- `GET /jobs/{id}/download` is rate-limited (poll budget).
+
+### Reliability
+- Downloads are verified with FFprobe before they are offered; jobs that should produce a file and don't, or produce an empty file, fail with `invalid_output`.
+- Download outputs now include `media` (probed format, duration, streams), like tool outputs.
+- Storage writes and S3 response building run off the event loop.
+
+### API (additive)
+- Top-level `request_id` in every response body (it was documented but missing). `error.request_id` kept.
+- `GET /api/v1/tools`: each tool adds `status`, `limitations`, `accepts`, `content_type` and typed `fields` (name, type, required, default, min/max, choices) for building forms. `options` unchanged.
+
+### Deployment
+- Docker base image `python:3.12-slim-trixie` (Debian 13, FFmpeg 7.1) instead of bookworm (FFmpeg 5.1). Build now checks FFmpeg and Python imports.
+- `boto3` is a pinned runtime dependency, so `STORAGE_BACKEND=s3` works in the image.
+- `render.yaml` prompts for `PUBLIC_BASE_URL` and sets `STORAGE_BACKEND=local` explicitly.
+
+### Docs
+- New: OPEN-SOURCE-RESEARCH.md, SECURITY-AUDIT.md, PRODUCTION-VERIFICATION-REPORT.md. Updated API, frontend, testing and platform docs.
+
 ## 2.1.0 — 2026-12-29 — Launch hardening
 
 No endpoint was removed or renamed; existing clients keep working. Behaviour changes are listed under **Changed**.

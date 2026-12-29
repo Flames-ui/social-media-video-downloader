@@ -82,6 +82,7 @@ Research summary (full table in ENGINEERING-REPORT.md): Celery, RQ, Dramatiq, AR
 **Scaling path** when one machine is not enough:
 1. Move job state to Postgres or Redis (replace `JobStore`).
 2. Run workers as separate processes with **Dramatiq** (LGPL, Redis or RabbitMQ broker) or **RQ** (BSD, Redis/Valkey) and keep the API stateless.
+   If job state moves to Postgres, **Procrastinate** (MIT, PostgreSQL-only, maintained — see OPEN-SOURCE-RESEARCH.md) avoids adding a broker at all.
 3. Switch `STORAGE_BACKEND=s3` so any worker's output can be served by any API node.
 4. Move rate limiting to the reverse proxy or a shared Redis counter.
 
