@@ -73,19 +73,21 @@ Returns a job (see below). Poll it.
 { "job_id": "c0ffee...", "kind": "download", "status": "running", "stage": "downloading",
   "progress": 0.42, "bytes_done": 4404019, "bytes_total": 10485760,
   "created_at": 1767000000.1, "started_at": 1767000000.3, "finished_at": null, "expires_at": 1767003600.1,
-  "outputs": [], "meta": {}, "error": null, "status_url": "/api/v1/jobs/c0ffee..." }
+  "outputs": [], "meta": {}, "error": null, "status_url": "https://api.mtrends.online/api/v1/jobs/c0ffee..." }
 ```
-`progress` is **measured** (bytes or FFmpeg time). It is `null` when the total is unknown — show an indeterminate bar with `stage` then. Suggested polling: every 1–2 s.
+`progress` is **measured** (bytes or FFmpeg time). It is `null` when the total is unknown — show an indeterminate bar with `stage` then. Suggested polling: every 1–2 s (polling has its own rate-limit budget, `POLL_RATE_LIMIT_PER_MINUTE`). `status_url` and `download_url` are absolute URLs on the API origin. `expires_at` counts from when the job finished.
 
 On success, each `outputs[]` entry has `name, filename, mime, label, size_bytes, download_url, expires_at, token` and for media tools `media` (ffprobe of the output).
 
 ### `POST /api/v1/jobs/{job_id}/cancel`
-Cancels queued/running jobs (FFmpeg is killed). 409 `conflict` when already finished.
+Cancels queued/running jobs (FFmpeg is killed). A queued job returns `status: cancelled` immediately; a running one returns `stage: cancelling` and turns `cancelled` within a moment. 409 `conflict` when already finished.
 
 ### `GET /api/v1/jobs/{job_id}/download?output=…&token=…`
 Signed, expiring link. Supports `Range` (resumable downloads, video seeking). Sent as an attachment with a clean filename; S3 storage redirects to a presigned URL.
 
 ## Processing tools (multipart/form-data) → 202 job
+
+Invalid options are rejected with **422 `invalid_parameter` before a job is created**.
 
 Every tool accepts its input as **either**
 - `file` — an upload, **or**
@@ -103,11 +105,11 @@ Every tool accepts its input as **either**
 | `/tools/audio-extract` | `format`, `bitrate` | audio file |
 | `/tools/normalize` | `format`, `target_lufs` (-30…-5, default -14) | normalized audio |
 | `/tools/thumbnail` | `at` (s; default 10% in), `format` jpg/png/webp, `width` | image |
-| `/tools/frames` | `every_seconds`, `max_frames` (≤300), `format` | ZIP of images |
-| `/tools/gif` | `start`, `duration` (≤30), `fps` (≤30), `width` (≤960) | GIF |
+| `/tools/frames` | `every_seconds` (0.1–3600), `max_frames` (1–200), `format` | ZIP of images |
+| `/tools/gif` | `start`, `duration` (0.5–30), `fps` (1–30), `width` (64–1280) | GIF |
 | `/tools/split` | `clip_seconds` (5–600) | ZIP of clips |
 | `/tools/whatsapp` | — | MP4 under 16 MB, ZIP of 30 s Status clips, MP3 |
-| `/tools/image` | `format` jpg/png/webp, `width`, `height` | image |
+| `/tools/image` | `format` jpg/png/webp, `width`, `height`, `quality` (1–100; lower = smaller file) | image |
 | `/tools/inspect` | — | **synchronous** ffprobe info (200, not a job) |
 
 Example:

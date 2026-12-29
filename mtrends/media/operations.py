@@ -48,6 +48,21 @@ class OpContext:
         return self.work_dir / name
 
 
+MP4_SAFE_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
+
+
+def _mp4_audio(info: MediaInfo) -> list[str]:
+    """Copy audio into MP4 only when MP4 can carry the codec; otherwise re-encode to AAC.
+
+    Stream-copying e.g. Vorbis from a WebM into an MP4 makes ffmpeg fail.
+    """
+    if not info.has_audio:
+        return ["-an"]
+    if (info.audio_codec or "").lower() in MP4_SAFE_AUDIO:
+        return ["-c:a", "copy"]
+    return ["-c:a", "aac", "-b:a", "160k"]
+
+
 def _threads() -> list[str]:
     return ["-threads", str(get_settings().ffmpeg_threads)]
 
@@ -163,7 +178,7 @@ async def crop(ctx: OpContext, src: Path, info: MediaInfo, *, x: int, y: int, wi
     width -= width % 2
     height -= height % 2
     out = ctx.out("cropped.mp4")
-    audio = ["-c:a", "copy"] if info.has_audio else ["-an"]
+    audio = _mp4_audio(info)
     await _run(ctx, ["-y", "-i", str(src), *_threads(), "-vf", f"crop={width}:{height}:{x}:{y}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", *audio, "-movflags", "+faststart", str(out)], info.duration)
     return out
 
@@ -178,7 +193,7 @@ async def resize(ctx: OpContext, src: Path, info: MediaInfo, *, width: Optional[
     w = str(width - width % 2) if width else "-2"
     h = str(height - height % 2) if height else "-2"
     out = ctx.out("resized.mp4")
-    audio = ["-c:a", "copy"] if info.has_audio else ["-an"]
+    audio = _mp4_audio(info)
     await _run(ctx, ["-y", "-i", str(src), *_threads(), "-vf", f"scale={w}:{h}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", *audio, "-movflags", "+faststart", str(out)], info.duration)
     return out
 
@@ -189,7 +204,7 @@ async def rotate(ctx: OpContext, src: Path, info: MediaInfo, *, degrees: int) ->
     if not filt:
         raise InvalidParameter("degrees must be 90, 180 or 270.")
     out = ctx.out("rotated.mp4")
-    audio = ["-c:a", "copy"] if info.has_audio else ["-an"]
+    audio = _mp4_audio(info)
     await _run(ctx, ["-y", "-i", str(src), *_threads(), "-vf", filt, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", *audio, "-metadata:s:v:0", "rotate=0", "-movflags", "+faststart", str(out)], info.duration)
     return out
 
@@ -311,7 +326,21 @@ async def normalize_audio(ctx: OpContext, src: Path, info: MediaInfo, *, fmt: st
 
 # ---------------------------------------------------------------- image tools
 
-async def image_convert(ctx: OpContext, src: Path, info: MediaInfo, *, fmt: str, width: Optional[int], height: Optional[int]) -> Path:
+def _image_quality_args(fmt: str, quality: Optional[int]) -> list[str]:
+    """quality 1-100 (higher = better, larger). PNG is lossless: quality sets compression effort only."""
+    if quality is None:
+        return list(IMAGE_FORMATS[fmt])
+    if not 1 <= quality <= 100:
+        raise InvalidParameter("quality must be between 1 and 100.")
+    if fmt == "jpg":
+        return ["-q:v", str(max(2, min(31, round(31 - (quality / 100) * 29))))]
+    if fmt == "webp":
+        return ["-quality", str(quality)]
+    return ["-compression_level", str(max(0, min(9, round(9 - quality / 100 * 9))))]
+
+
+async def image_convert(ctx: OpContext, src: Path, info: MediaInfo, *, fmt: str, width: Optional[int], height: Optional[int],
+                        quality: Optional[int] = None) -> Path:
     if not info.has_video:
         raise InvalidParameter("This tool needs an image file.")
     if fmt not in IMAGE_FORMATS:
@@ -323,7 +352,7 @@ async def image_convert(ctx: OpContext, src: Path, info: MediaInfo, *, fmt: str,
                 raise InvalidParameter("Width and height must be between 1 and 10000.")
         vf = ["-vf", f"scale={width or -1}:{height or -1}"]
     out = ctx.out(f"image.{fmt}")
-    await _run(ctx, ["-y", "-i", str(src), "-frames:v", "1", *vf, *IMAGE_FORMATS[fmt], str(out)], None)
+    await _run(ctx, ["-y", "-i", str(src), "-frames:v", "1", *vf, *_image_quality_args(fmt, quality), str(out)], None)
     return out
 
 

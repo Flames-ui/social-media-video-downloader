@@ -22,6 +22,10 @@ class Storage(ABC):
         """A local filesystem path if the backend has one (used for chaining tools)."""
 
     @abstractmethod
+    def fetch_to(self, job_id: str, name: str, dest: Path) -> bool:
+        """Copy an object to a local path (tool chaining). False if it does not exist."""
+
+    @abstractmethod
     def response(self, job_id: str, name: str, *, filename: str, mime: str) -> Response:
         """HTTP response delivering the object (supports Range for local files)."""
 

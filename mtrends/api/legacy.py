@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import shutil
 import xml.etree.ElementTree as ET
@@ -120,7 +121,7 @@ async def fetch_single_rss(client: httpx.AsyncClient, feed_url: str, platform: s
             except (ValueError, AttributeError):
                 continue
     except (httpx.HTTPError, ET.ParseError) as exc:
-        print(f"RSS fetch failed for {feed_url}: {type(exc).__name__}")
+        logging.getLogger("mtrends.legacy").info("RSS fetch failed for %s: %s", feed_url, type(exc).__name__)
     return videos
 
 
@@ -261,8 +262,9 @@ async def analyze_video(body: VideoAnalysisRequest, request: Request):
     from ..security.signing import make_token
     s = get_settings()
     token, _ = make_token(s.signing_secret, job["job_id"], "media.mp4", s.download_link_ttl)
+    from .views import api_base
     return VideoAnalysisResponse(success=True, video_url=job["status_url"],
-                                 download_url=f"/api/video/download-file/{job['job_id']}?token={token}",
+                                 download_url=f"{api_base(request)}/api/video/download-file/{job['job_id']}?token={token}",
                                  title=title, description=description, summary=summary, tags=tags,
                                  duration=int(meta.duration or 0), thumbnail=meta.thumbnail or "")
 

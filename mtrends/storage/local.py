@@ -32,7 +32,9 @@ class LocalStorage(Storage):
         d = self._dir(job_id)
         d.mkdir(parents=True, exist_ok=True)
         dest = safe_child(d, name)
-        shutil.move(str(src), dest)
+        tmp = dest.with_name(f".{dest.name}.partial")
+        shutil.move(str(src), tmp)  # same filesystem: rename; otherwise copy, then atomic rename below
+        tmp.replace(dest)
         return dest.stat().st_size
 
     def exists(self, job_id: str, name: str) -> bool:
@@ -44,6 +46,16 @@ class LocalStorage(Storage):
     def local_path(self, job_id: str, name: str) -> Path | None:
         p = safe_child(self._dir(job_id), name)
         return p if p.is_file() else None
+
+    def fetch_to(self, job_id: str, name: str, dest: Path) -> bool:
+        try:
+            src = self.local_path(job_id, name)
+        except Exception:
+            return False
+        if src is None:
+            return False
+        shutil.copyfile(src, dest)
+        return True
 
     def response(self, job_id: str, name: str, *, filename: str, mime: str) -> Response:
         p = self.local_path(job_id, name)

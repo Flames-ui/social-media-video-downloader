@@ -1,5 +1,40 @@
 # Changelog
 
+## 2.1.0 — 2026-12-29 — Launch hardening
+
+No endpoint was removed or renamed; existing clients keep working. Behaviour changes are listed under **Changed**.
+
+### Security
+- **SSRF through yt-dlp closed**: every connection a yt-dlp thread opens is checked at connect time against the public-address rules (`security/netguard.py`). Covers redirects, CDN/manifest/fragment URLs and DNS rebinding. yt-dlp now downloads only natively (no FFmpeg/aria2c child processes fetching URLs), and formats over rtmp/rtsp/mms/f4m/ism are excluded.
+- **Client-IP spoofing fixed**: the rate-limit key used the left-most `X-Forwarded-For` entry, which the client writes. It now reads `TRUSTED_PROXY_HOPS` entries from the right. Uvicorn no longer trusts forwarded headers from any IP (`--forwarded-allow-ips='*'` removed).
+- **Production start-up checks**: `APP_ENV=production` refuses to start without a `SIGNING_SECRET` of ≥32 characters, with `CORS_ORIGINS=*`, or with a non-https `PUBLIC_BASE_URL`. Invalid `APP_ENV`/storage settings are refused.
+- **Chunked uploads capped**: request bodies are counted while streaming, so uploads without `Content-Length` can no longer bypass `MAX_UPLOAD_MB`. The 413 keeps CORS headers so browsers can read it.
+- **Decompression bombs / stream floods**: inputs with more than `MAX_STREAMS` streams or frames over `MAX_IMAGE_PIXELS` are refused.
+- **FFmpeg resource limits**: lower priority, CPU-time cap, output-file-size cap, no core dumps.
+- Job ids are now 128-bit (were 96-bit). Direct-download file extensions come from an allowlist.
+
+### Fixed
+- Outputs expired `JOB_TTL_SECONDS` after **creation**, so a job that queued or ran long could expire almost at once. They now expire that long after the job **finishes**; queued/running jobs are never cleaned up.
+- Cancelling a **queued** job left it `queued` until a worker slot freed; it is now `cancelled` at once.
+- Long FFmpeg steps that report no progress could be failed as `stalled`; the worker now writes its own heartbeat.
+- On shutdown, unfinished jobs are marked `worker_shutdown` instead of being left `running`.
+- Crop/resize/rotate of WebM/MKV with Vorbis/Opus audio failed (copied into MP4); incompatible audio is now re-encoded to AAC.
+- S3 storage: chaining an S3-stored output into another tool failed (local files only); large prefixes are now deleted page by page; upload failures return a clean `storage_failed` error.
+- Local storage writes outputs atomically.
+- `download_url`/`status_url` were relative to the API, so a frontend on another origin resolved them against itself. They are now absolute.
+
+### Added
+- `/tools/image` `quality` (1–100) for JPG/WebP compression and PNG compression level.
+- Richer `GET /api/v1/tools` catalogue: id, name, category, method, path, input, outputs, options, `async_job`.
+- Separate polling budget `POLL_RATE_LIMIT_PER_MINUTE` (240) for `GET /jobs/{id}`.
+- Only one process may use a `DATA_DIR` (file lock).
+- `tests/test_hardening.py` (28 tests) and `tests/test_storage_s3.py` (S3 against a local S3 server). FRONTEND-INTEGRATION.md, PRODUCTION-READINESS-REPORT.md.
+
+### Changed
+- Invalid tool options now return **422 `invalid_parameter` before a job is created** (previously some created a job that then failed).
+- `render.yaml` uses the `standard` plan (1 CPU / 2 GB) instead of `starter` (0.5 CPU / 512 MB, too small for FFmpeg), and sets `TRUSTED_PROXY_HOPS=1`, `FFMPEG_THREADS=1`.
+- New settings: `TRUSTED_PROXY_HOPS`, `POLL_RATE_LIMIT_PER_MINUTE`, `MAX_IMAGE_PIXELS`, `MAX_STREAMS`.
+
 ## 2.0.0 — 2026-12-29 — MTrends Media Tools backend
 
 Complete rebuild of the ReelsDown API into the MTrends Media Tools engine. Old endpoints keep working.

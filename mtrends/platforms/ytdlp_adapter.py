@@ -15,6 +15,7 @@ from yt_dlp.utils import DownloadCancelled, DownloadError, ExtractorError
 from ..config import get_settings
 from ..errors import AuthRequired, Cancelled, InvalidParameter, MediaUnavailable, ProcessingFailed, TooLarge, UnsupportedPlatform
 from ..media.operations import MIME
+from ..security.netguard import BlockedConnection, guarded
 from .base import (DownloadRequest, DownloadResult, FormatOption, MediaMetadata, PlatformAdapter, ProgressCb,
                    SupportStatus)
 
@@ -24,6 +25,19 @@ QUALITIES = ("2160", "1440", "1080", "720", "480", "360", "240")
 AUDIO_FORMATS = ("mp3", "m4a", "opus", "wav", "flac")
 FORMAT_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}(\+[A-Za-z0-9_.\-]{1,40})?$")
 
+
+
+def _refuse_ffmpeg_network_download(self, filename, info_dict):  # pragma: no cover - exercised in tests via direct call
+    """yt-dlp's HLS downloader can 'delegate' a stream to an ffmpeg child process, which would fetch
+    URLs outside netguard. MTrends never needs that (live streams are refused), so it is disabled."""
+    self.report_error("Network download through ffmpeg is disabled on this server.")
+    return False
+
+
+from yt_dlp.downloader.external import FFmpegFD as _FFmpegFD  # noqa: E402
+
+_FFmpegFD.real_download = _refuse_ffmpeg_network_download  # type: ignore[method-assign]
+
 # Analysis runs yt-dlp in threads; bound it so analyze spam can't eat the box.
 _ANALYZE_SLOTS = threading.BoundedSemaphore(4)
 
@@ -32,10 +46,25 @@ class _SizeExceeded(Exception):
     pass
 
 
+def _blocked_in_chain(exc: BaseException) -> bool:
+    seen = 0
+    cur: BaseException | None = exc
+    while cur is not None and seen < 10:
+        if isinstance(cur, BlockedConnection) or "blocked connection to a private" in str(cur).lower():
+            return True
+        nxt = getattr(cur, "exc_info", None)
+        cur = (nxt[1] if nxt and len(nxt) > 1 and nxt[1] is not cur else None) or cur.__cause__ or cur.__context__
+        seen += 1
+    return False
+
+
 def classify_error(exc: Exception) -> Exception:
     msg = str(exc)
     low = msg.lower()
     log.info("yt-dlp error: %s", msg[:500])
+    if _blocked_in_chain(exc):
+        from ..errors import BlockedURL
+        return BlockedURL("This link leads to a private or reserved network address.")
     if "unsupported url" in low:
         return UnsupportedPlatform("This link is not a supported media page.")
     if "drm" in low:
@@ -87,6 +116,13 @@ def _base_opts() -> dict:
         "max_filesize": s.max_download_bytes,
         "allow_unplayable_formats": False,  # never touch DRM formats
         "logger": _QuietLogger(),
+        # Network downloads stay inside Python (where netguard checks every connect): never hand a
+        # URL to an ffmpeg/aria2c/curl child process, which would bypass the guard.
+        "hls_prefer_native": True,
+        "external_downloader": {"default": "native"},
+        "concurrent_fragment_downloads": 1,
+        "noprogress": True,
+        "check_formats": False,
     }
     if s.ytdlp_cookies_file and Path(s.ytdlp_cookies_file).is_file():
         opts["cookiefile"] = s.ytdlp_cookies_file  # operator-provided, authorized account only
@@ -156,7 +192,7 @@ class YtDlpAdapter(PlatformAdapter):
             from ..errors import Busy
             raise Busy("The server is busy. Please try again shortly.")
         try:
-            with yt_dlp.YoutubeDL(_base_opts()) as ydl:
+            with guarded(), yt_dlp.YoutubeDL(_base_opts()) as ydl:
                 info = ydl.extract_info(url, download=False)
         except (DownloadError, ExtractorError) as exc:
             raise classify_error(exc) from None
@@ -215,7 +251,8 @@ class YtDlpAdapter(PlatformAdapter):
                 raise ProcessingFailed("Audio conversion is unavailable: FFmpeg is not installed on the server.")
             extra["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": req.audio_format,
                                         "preferredquality": "0" if req.audio_format in ("wav", "flac") else "192"}]
-            return "bestaudio/best", extra
+            safe = "[protocol!*=rtmp][protocol!*=rtsp][protocol!*=mms][protocol!=f4m][protocol!=ism]"
+            return f"bestaudio{safe}/best{safe}", extra
         if req.format_id:
             if not FORMAT_ID_RE.match(req.format_id):
                 raise InvalidParameter("Invalid format_id.")
@@ -227,6 +264,9 @@ class YtDlpAdapter(PlatformAdapter):
             sel = f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b" if has_ffmpeg else f"b[height<={h}]/b"
         else:
             raise InvalidParameter(f"quality must be 'best' or one of {', '.join(QUALITIES)}.")
+        # Only protocols yt-dlp downloads natively in Python (no rtmp/rtsp/mms/f4m handed to ffmpeg).
+        safe = "[protocol!*=rtmp][protocol!*=rtsp][protocol!*=mms][protocol!=f4m][protocol!=ism]"
+        sel = "/".join(_add_filter(part, safe) for part in sel.split("/"))
         if has_ffmpeg:
             extra["merge_output_format"] = "mp4/mkv"
             extra["format_sort"] = ["vcodec:h264", "acodec:aac", "ext:mp4:m4a"]
@@ -273,7 +313,7 @@ class YtDlpAdapter(PlatformAdapter):
             "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {s.max_media_duration_seconds}"),
         }
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with guarded(), yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(req.url, download=False)
                 if not info:
                     raise MediaUnavailable("We could not read this media from the platform.")
@@ -326,6 +366,11 @@ class YtDlpAdapter(PlatformAdapter):
         finally:
             flag.set()  # stop the worker thread on cancel/timeout; harmless if finished
             watcher.cancel()
+
+
+def _add_filter(part: str, flt: str) -> str:
+    """Append a filter to every format in a selector piece like 'bv*[height<=720]+ba'."""
+    return "+".join(p + flt for p in part.split("+"))
 
 
 async def _maybe_await(r):

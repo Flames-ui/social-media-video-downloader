@@ -34,6 +34,69 @@ def _error(status: int, code: str, message: str, request: Request, details: dict
                         status_code=status, headers=headers)
 
 
+class BodySizeLimit:
+    """Pure ASGI guard that counts request-body bytes as they stream in.
+
+    The Content-Length check alone is bypassed by chunked uploads (no
+    Content-Length), which Starlette would otherwise spool to disk without
+    limit before any handler runs.
+    """
+
+    def __init__(self, app, *, single_cap: int, merge_cap: int, message: str):
+        self.app, self.single_cap, self.merge_cap, self.message = app, single_cap, merge_cap, message
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            return await self.app(scope, receive, send)
+        cap = self.merge_cap if scope.get("path", "").endswith("/tools/merge") else self.single_cap
+        for k, v in scope.get("headers", []):
+            if k == b"content-length" and v.isdigit() and int(v) > cap:
+                return await self._reject(scope, send)
+        seen = 0
+        exceeded = False
+        replaced = False
+
+        async def guarded_receive():
+            nonlocal seen, exceeded
+            msg = await receive()
+            if msg["type"] == "http.request":
+                seen += len(msg.get("body", b""))
+                if seen > cap:
+                    exceeded = True
+                    raise _BodyTooLarge()
+            return msg
+
+        async def guarded_send(msg):
+            # Whatever the framework answers after an over-limit body (FastAPI turns parse
+            # errors into 400) is replaced by one consistent 413.
+            nonlocal replaced
+            if exceeded:
+                if not replaced:
+                    replaced = True
+                    await self._reject(scope, send)
+                return
+            await send(msg)
+
+        try:
+            await self.app(scope, guarded_receive, guarded_send)
+        except _BodyTooLarge:
+            if not replaced:
+                await self._reject(scope, send)
+
+    async def _reject(self, scope, send):
+        import json
+        body = json.dumps({"success": False, "error": {"code": "too_large", "message": self.message,
+                                                       "request_id": None, "details": {}}}).encode()
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                                (b"connection", b"close")]})
+        await send({"type": "http.response.body", "body": body})
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
 def _is_legacy(request: Request) -> bool:
     return not request.url.path.startswith("/api/v1")
 
@@ -59,13 +122,20 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="MTrends Media Tools API",
         version=__version__,
-        description="Media download, conversion and processing backend for https://mtrends.online. See API.md.",
+        description="MTrends Media Tools: media download, conversion and processing backend for https://mtrends.online. "
+                    "See API.md and FRONTEND-INTEGRATION.md.",
+        contact={"name": "MTrends Media Tools", "url": "https://mtrends.online"},
         lifespan=lifespan,
         docs_url="/docs",
         redoc_url="/redoc",
     )
 
-    app.add_middleware(
+    upload_cap = settings.max_upload_bytes * settings.max_merge_inputs + 1024 * 1024
+    single_cap = settings.max_upload_bytes + 1024 * 1024
+    app.add_middleware(BodySizeLimit, single_cap=single_cap, merge_cap=upload_cap,
+                       message=f"Uploads are limited to {settings.max_upload_bytes // 1048576} MB per file.")
+
+    app.add_middleware(  # added after BodySizeLimit so CORS wraps it and 413s stay readable by the browser
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=False,
@@ -75,25 +145,21 @@ def create_app() -> FastAPI:
         max_age=600,
     )
 
-    upload_cap = settings.max_upload_bytes * settings.max_merge_inputs + 1024 * 1024
-    single_cap = settings.max_upload_bytes + 1024 * 1024
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
         rid = request.headers.get("x-request-id", "")
         rid = rid if rid.isalnum() and len(rid) <= 64 else secrets.token_hex(8)
         request.state.request_id = rid
-        if request.method == "POST":
-            cl = request.headers.get("content-length")
-            cap = upload_cap if request.url.path.endswith("/tools/merge") else single_cap
-            if cl and cl.isdigit() and int(cl) > cap:
-                return _error(413, "too_large", f"Uploads are limited to {settings.max_upload_bytes // 1048576} MB per file.", request)
         start = time.perf_counter()
         response = await call_next(request)
         response.headers["X-Request-ID"] = rid
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
+        if not request.url.path.startswith(("/docs", "/redoc")):
+            response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
         log.info("%s %s %s %.0fms rid=%s", request.method, request.url.path, response.status_code,
                  (time.perf_counter() - start) * 1000, rid)
         return response

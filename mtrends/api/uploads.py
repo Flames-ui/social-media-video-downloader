@@ -67,13 +67,17 @@ async def resolve_source(*, file: Optional[UploadFile], source_job_id: Optional[
             raise InvalidParameter("source_output and source_token are required with source_job_id.")
         if not verify_token(get_settings().signing_secret, source_job_id, source_output, source_token):
             raise NotFound("The source file link is invalid or has expired.")
-        storage = get_storage()
-        local = storage.local_path(source_job_id, source_output)
-        if local is None:
-            raise NotFound("The source file has expired or is not available for chaining on this storage backend.")
-        import shutil
-        ext = local.suffix
+        import asyncio
+        import re
+        ext = Path(source_output).suffix.lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
+            raise InvalidParameter("Invalid source_output.")
         dest = dest_dir / f"input_{index}{ext}"
-        shutil.copyfile(local, dest)
+        try:
+            found = await asyncio.to_thread(get_storage().fetch_to, source_job_id, source_output, dest)
+        except Exception:
+            found = False
+        if not found:
+            raise NotFound("The source file has expired or does not exist.")
         return dest, await validate_media(dest, expect), None
     raise InvalidParameter("Upload a file, or pass source_job_id/source_output/source_token from a previous job.")

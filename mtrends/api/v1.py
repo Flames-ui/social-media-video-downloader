@@ -18,7 +18,7 @@ from ..media.ffmpeg import MediaInfo
 from ..platforms.base import DownloadRequest
 from ..platforms.registry import registry
 from ..security.files import clean_title
-from ..security.ratelimit import client_ip, job_rate_limit, rate_limit
+from ..security.ratelimit import client_ip, job_rate_limit, poll_rate_limit, rate_limit
 from ..security.signing import verify_token
 from ..security.urls import validate_public_url
 from ..storage import get_storage
@@ -39,30 +39,70 @@ def ok(data, status: int = 200) -> JSONResponse:
 
 # ------------------------------------------------------------------ catalog
 
+def _t(id, name, category, method, path, input, outputs, options, endpoint=None, sync=False):
+    return {"id": id, "name": name, "category": category, "method": method, "path": path,
+            "endpoint": endpoint or f"{method} {path}", "input": input, "async_job": not sync,
+            "outputs": outputs, "options": options}
+
+
+_SRC = "file (multipart) or source_job_id+source_output+source_token"
 TOOLS = [
-    {"id": "video-downloader", "endpoint": "POST /api/v1/media/download", "input": "url"},
-    {"id": "video-to-mp3", "endpoint": "POST /api/v1/media/download (mode=audio) or POST /api/v1/tools/audio-extract", "input": "url|file"},
-    {"id": "thumbnail-downloader", "endpoint": "POST /api/v1/media/download (mode=thumbnail)", "input": "url"},
-    {"id": "video-converter", "endpoint": "POST /api/v1/tools/convert", "input": "file"},
-    {"id": "video-compressor", "endpoint": "POST /api/v1/tools/compress", "input": "file"},
-    {"id": "video-trimmer", "endpoint": "POST /api/v1/tools/trim", "input": "file"},
-    {"id": "video-cropper", "endpoint": "POST /api/v1/tools/crop", "input": "file"},
-    {"id": "video-resizer", "endpoint": "POST /api/v1/tools/resize", "input": "file"},
-    {"id": "video-rotator", "endpoint": "POST /api/v1/tools/rotate", "input": "file"},
-    {"id": "video-merger", "endpoint": "POST /api/v1/tools/merge (kind=video)", "input": "files"},
-    {"id": "audio-merger", "endpoint": "POST /api/v1/tools/merge (kind=audio)", "input": "files"},
-    {"id": "audio-extractor", "endpoint": "POST /api/v1/tools/audio-extract", "input": "file"},
-    {"id": "audio-converter", "endpoint": "POST /api/v1/tools/convert (format=mp3|wav|aac|flac|...)", "input": "file"},
-    {"id": "audio-trimmer", "endpoint": "POST /api/v1/tools/trim", "input": "file"},
-    {"id": "audio-normalizer", "endpoint": "POST /api/v1/tools/normalize", "input": "file"},
-    {"id": "thumbnail-maker", "endpoint": "POST /api/v1/tools/thumbnail", "input": "file"},
-    {"id": "frame-extractor", "endpoint": "POST /api/v1/tools/frames", "input": "file"},
-    {"id": "gif-maker", "endpoint": "POST /api/v1/tools/gif", "input": "file"},
-    {"id": "video-splitter", "endpoint": "POST /api/v1/tools/split", "input": "file"},
-    {"id": "whatsapp-video", "endpoint": "POST /api/v1/tools/whatsapp", "input": "file"},
-    {"id": "image-converter", "endpoint": "POST /api/v1/tools/image", "input": "file"},
-    {"id": "media-inspector", "endpoint": "POST /api/v1/tools/inspect", "input": "file"},
+    _t("video-downloader", "Video Downloader", "download", "POST", "/api/v1/media/download", "url", ["video"],
+       {"mode": "video", "quality": "best|2160|1440|1080|720|480|360|240", "format_id": "from /media/analyze"}),
+    _t("video-to-mp3", "Video to MP3", "download", "POST", "/api/v1/media/download", "url|file", ["audio"],
+       {"mode": "audio", "audio_format": "mp3|m4a|opus|wav|flac"},
+       endpoint="POST /api/v1/media/download (mode=audio) or POST /api/v1/tools/audio-extract"),
+    _t("thumbnail-downloader", "Thumbnail Downloader", "download", "POST", "/api/v1/media/download", "url", ["image"],
+       {"mode": "thumbnail"}, endpoint="POST /api/v1/media/download (mode=thumbnail)"),
+    _t("video-converter", "Video Converter", "video", "POST", "/api/v1/tools/convert", _SRC, ["video"], {"format": "mp4|webm|mov|mkv"}),
+    _t("video-compressor", "Video Compressor", "video", "POST", "/api/v1/tools/compress", _SRC, ["video"],
+       {"quality": "high|medium|low", "target_mb": "1-2000", "max_height": "240|360|480|540|720|1080"}),
+    _t("video-trimmer", "Video Trimmer", "video", "POST", "/api/v1/tools/trim", _SRC, ["video"], {"start": "seconds", "end": "seconds"}),
+    _t("video-cropper", "Video Cropper", "video", "POST", "/api/v1/tools/crop", _SRC, ["video"], {"x": "px", "y": "px", "width": "px>=16", "height": "px>=16"}),
+    _t("video-resizer", "Video Resizer", "video", "POST", "/api/v1/tools/resize", _SRC, ["video"], {"width": "16-7680", "height": "16-7680"}),
+    _t("video-rotator", "Video Rotator", "video", "POST", "/api/v1/tools/rotate", _SRC, ["video"], {"degrees": "90|180|270"}),
+    _t("video-merger", "Video Merger", "video", "POST", "/api/v1/tools/merge", "files (2..MAX_MERGE_INPUTS)", ["video"], {"kind": "video"},
+       endpoint="POST /api/v1/tools/merge (kind=video)"),
+    _t("video-splitter", "Video Splitter", "video", "POST", "/api/v1/tools/split", _SRC, ["zip"], {"clip_seconds": "5-600"}),
+    _t("gif-maker", "Video to GIF", "video", "POST", "/api/v1/tools/gif", _SRC, ["image"],
+       {"start": "seconds", "duration": "0.5-30", "fps": "1-30", "width": "64-1280"}),
+    _t("frame-extractor", "Frame Extractor", "video", "POST", "/api/v1/tools/frames", _SRC, ["zip"],
+       {"every_seconds": "0.1-3600", "max_frames": "1-200", "format": "jpg|png|webp"}),
+    _t("thumbnail-maker", "Thumbnail Generator", "video", "POST", "/api/v1/tools/thumbnail", _SRC, ["image"],
+       {"at": "seconds", "format": "jpg|png|webp", "width": "px"}),
+    _t("whatsapp-video", "WhatsApp Video Pack", "video", "POST", "/api/v1/tools/whatsapp", _SRC, ["video", "zip", "audio"], {}),
+    _t("audio-extractor", "Audio Extractor", "audio", "POST", "/api/v1/tools/audio-extract", _SRC, ["audio"],
+       {"format": "mp3|aac|m4a|wav|flac|ogg|opus", "bitrate": "64|96|128|160|192|256|320"}),
+    _t("audio-converter", "Audio Converter (MP3/WAV/AAC/FLAC)", "audio", "POST", "/api/v1/tools/convert", _SRC, ["audio"],
+       {"format": "mp3|aac|m4a|wav|flac|ogg|opus", "bitrate": "64|96|128|160|192|256|320"},
+       endpoint="POST /api/v1/tools/convert (format=mp3|wav|aac|flac|...)"),
+    _t("audio-trimmer", "Audio Trimmer", "audio", "POST", "/api/v1/tools/trim", _SRC, ["audio"], {"start": "seconds", "end": "seconds"}),
+    _t("audio-merger", "Audio Merger", "audio", "POST", "/api/v1/tools/merge", "files (2..MAX_MERGE_INPUTS)", ["audio"],
+       {"kind": "audio", "format": "mp3|aac|m4a|wav|flac|ogg|opus"}, endpoint="POST /api/v1/tools/merge (kind=audio)"),
+    _t("audio-normalizer", "Audio Normalizer", "audio", "POST", "/api/v1/tools/normalize", _SRC, ["audio"],
+       {"format": "mp3|aac|m4a|wav|flac|ogg|opus", "target_lufs": "-30..-5"}),
+    _t("image-converter", "Image Converter / Resizer / Compressor", "image", "POST", "/api/v1/tools/image", _SRC, ["image"],
+       {"format": "jpg|png|webp", "width": "1-10000", "height": "1-10000", "quality": "1-100"}),
+    _t("media-inspector", "Media Inspector (video, audio, image)", "inspect", "POST", "/api/v1/tools/inspect", _SRC, ["json"], {}, sync=True),
 ]
+
+
+def _check_audio_format(fmt: str, bitrate: Optional[int] = None) -> str:
+    fmt = (fmt or "").lower().strip()
+    if fmt not in ops.AUDIO_FORMATS:
+        raise InvalidParameter(f"format must be one of {', '.join(ops.AUDIO_FORMATS)}.")
+    if bitrate is not None and bitrate not in ops.AUDIO_BITRATES:
+        raise InvalidParameter(f"bitrate must be one of {sorted(ops.AUDIO_BITRATES)} kbps.")
+    return fmt
+
+
+def _check_image_format(fmt: str) -> str:
+    fmt = (fmt or "").lower().strip()
+    if fmt == "jpeg":
+        fmt = "jpg"
+    if fmt not in ops.IMAGE_FORMATS:
+        raise InvalidParameter("format must be jpg, png or webp.")
+    return fmt
 
 
 @router.get("/platforms", summary="Platform capability registry", dependencies=[Depends(rate_limit)])
@@ -122,19 +162,19 @@ async def download(body: DownloadRequestModel, request: Request, mgr: JobManager
 
     job = mgr.submit("download", handler, client=client_ip(request), params={"url": url, "mode": body.mode, "quality": body.quality},
                      meta={"platform": adapter.id})
-    return ok(job_view(job), 202)
+    return ok(job_view(job, request), 202)
 
 
 # ------------------------------------------------------------------ jobs
 
-@router.get("/jobs/{job_id}", summary="Job status (poll this)")
-async def job_status(job_id: str, mgr: JobManager = Depends(get_manager)):
-    return ok(job_view(mgr.get(job_id)))
+@router.get("/jobs/{job_id}", summary="Job status (poll this)", dependencies=[Depends(poll_rate_limit)])
+async def job_status(job_id: str, request: Request, mgr: JobManager = Depends(get_manager)):
+    return ok(job_view(mgr.get(job_id), request))
 
 
 @router.post("/jobs/{job_id}/cancel", summary="Cancel a queued or running job", dependencies=[Depends(rate_limit)])
-async def job_cancel(job_id: str, mgr: JobManager = Depends(get_manager)):
-    return ok(job_view(mgr.cancel(job_id)))
+async def job_cancel(job_id: str, request: Request, mgr: JobManager = Depends(get_manager)):
+    return ok(job_view(mgr.cancel(job_id), request))
 
 
 @router.get("/jobs/{job_id}/download", summary="Download a job output (signed link; supports HTTP Range)")
@@ -169,7 +209,7 @@ async def _tool_job(kind: str, request: Request, mgr: JobManager, *, file: Optio
         return await op(ctx, src, info, title)
 
     job = mgr.submit(kind, handler, client=client_ip(request), params=params, meta={"input": info.to_dict()}, prepared_dir=work)
-    return ok(job_view(job), 202)
+    return ok(job_view(job, request), 202)
 
 
 def _octx(ctx: JobContext, stage: str) -> ops.OpContext:
@@ -217,6 +257,13 @@ async def tool_compress(request: Request, target_mb: Optional[float] = Form(None
                         max_height: Optional[int] = Form(None), file: Optional[UploadFile] = File(None),
                         source_job_id: Optional[str] = Form(None), source_output: Optional[str] = Form(None),
                         source_token: Optional[str] = Form(None), mgr: JobManager = Depends(get_manager)):
+    if quality not in ("high", "medium", "low"):
+        raise InvalidParameter("quality must be high, medium or low.")
+    if max_height is not None and max_height not in (240, 360, 480, 540, 720, 1080):
+        raise InvalidParameter("max_height must be one of 240, 360, 480, 540, 720, 1080.")
+    if target_mb is not None and not 1 <= target_mb <= 2000:
+        raise InvalidParameter("target_mb must be between 1 and 2000.")
+
     async def op(ctx, src, info, title):
         out = await ops.compress_video(_octx(ctx, "compressing"), src, info, target_mb=target_mb, quality=quality, max_height=max_height)
         return await _store_with_info(ctx, out, title, "compressed", "Compressed MP4")
@@ -230,6 +277,9 @@ async def tool_trim(request: Request, start: float = Form(0.0), end: Optional[fl
                     file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
                     source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
                     mgr: JobManager = Depends(get_manager)):
+    if start < 0 or (end is not None and end <= start):
+        raise InvalidParameter("start must be >= 0 and end must be after start.")
+
     async def op(ctx, src, info, title):
         ext = "mp4" if info.has_video and not info.is_image else ("mp3" if src.suffix.lower() not in (".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus") else src.suffix.lstrip(".").lower())
         out = await ops.trim(_octx(ctx, "trimming"), src, info, start=start, end=end, ext=ext)
@@ -266,6 +316,9 @@ async def tool_resize(request: Request, width: Optional[int] = Form(None), heigh
 async def tool_rotate(request: Request, degrees: int = Form(...), file: Optional[UploadFile] = File(None),
                       source_job_id: Optional[str] = Form(None), source_output: Optional[str] = Form(None),
                       source_token: Optional[str] = Form(None), mgr: JobManager = Depends(get_manager)):
+    if degrees not in (90, 180, 270):
+        raise InvalidParameter("degrees must be 90, 180 or 270.")
+
     async def op(ctx, src, info, title):
         out = await ops.rotate(_octx(ctx, "rotating"), src, info, degrees=degrees)
         return await _store_with_info(ctx, out, title, "rotated", "Rotated MP4")
@@ -283,6 +336,8 @@ async def tool_merge(request: Request, files: list[UploadFile] = File(...), kind
         raise InvalidParameter("kind must be video or audio.")
     if not 2 <= len(files) <= s.max_merge_inputs:
         raise InvalidParameter(f"Upload between 2 and {s.max_merge_inputs} files.")
+    if kind == "audio":
+        format = _check_audio_format(format, bitrate)
     work = mgr.prepare_dir()
     try:
         saved = [await save_upload(f, work, i, expect=("video",) if kind == "video" else ("video", "audio")) for i, f in enumerate(files)]
@@ -301,7 +356,7 @@ async def tool_merge(request: Request, files: list[UploadFile] = File(...), kind
 
     job = mgr.submit("merge", handler, client=client_ip(request), params={"kind": kind, "inputs": len(paths)},
                      meta={"inputs": [i.to_dict() for i in infos]}, prepared_dir=work)
-    return ok(job_view(job), 202)
+    return ok(job_view(job, request), 202)
 
 
 @router.post("/tools/audio-extract", status_code=202, summary="Extract the audio track (video to MP3 etc.)")
@@ -309,7 +364,7 @@ async def tool_audio_extract(request: Request, format: str = Form("mp3"), bitrat
                              file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
                              source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
                              mgr: JobManager = Depends(get_manager)):
-    fmt = format.lower()
+    fmt = _check_audio_format(format, bitrate)
 
     async def op(ctx, src, info, title):
         out = await ops.extract_audio(_octx(ctx, "extracting audio"), src, info, fmt=fmt, bitrate=bitrate)
@@ -323,11 +378,15 @@ async def tool_normalize(request: Request, format: str = Form("mp3"), target_luf
                          file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
                          source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
                          mgr: JobManager = Depends(get_manager)):
+    fmt = _check_audio_format(format)
+    if not -30 <= target_lufs <= -5:
+        raise InvalidParameter("target_lufs must be between -30 and -5.")
+
     async def op(ctx, src, info, title):
-        out = await ops.normalize_audio(_octx(ctx, "normalizing"), src, info, fmt=format.lower(), target_lufs=target_lufs)
+        out = await ops.normalize_audio(_octx(ctx, "normalizing"), src, info, fmt=fmt, target_lufs=target_lufs)
         return await _store_with_info(ctx, out, title, "normalized", "Normalized audio")
     return await _tool_job("normalize", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
-                           source_token=source_token, op=op, params={"format": format, "target_lufs": target_lufs})
+                           source_token=source_token, op=op, params={"format": fmt, "target_lufs": target_lufs})
 
 
 @router.post("/tools/thumbnail", status_code=202, summary="Grab a still image from a video")
@@ -335,9 +394,15 @@ async def tool_thumbnail(request: Request, at: Optional[float] = Form(None), for
                          file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
                          source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
                          mgr: JobManager = Depends(get_manager)):
+    fmt = _check_image_format(format)
+    if width is not None and not 16 <= width <= 7680:
+        raise InvalidParameter("width must be between 16 and 7680.")
+    if at is not None and at < 0:
+        raise InvalidParameter("at cannot be negative.")
+
     async def op(ctx, src, info, title):
         await ctx.stage("extracting frame")
-        out = await ops.thumbnail(_octx(ctx, "extracting frame"), src, info, at=at, fmt=format.lower(), width=width)
+        out = await ops.thumbnail(_octx(ctx, "extracting frame"), src, info, at=at, fmt=fmt, width=width)
         return await _store_with_info(ctx, out, title, "thumbnail", "Thumbnail")
     return await _tool_job("thumbnail", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
                            source_token=source_token, op=op, params={"at": at, "format": format}, expect=("video",))
@@ -348,9 +413,15 @@ async def tool_frames(request: Request, every_seconds: float = Form(1.0), max_fr
                       file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
                       source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
                       mgr: JobManager = Depends(get_manager)):
+    fmt = _check_image_format(format)
+    if not 0.1 <= every_seconds <= 3600:
+        raise InvalidParameter("every_seconds must be between 0.1 and 3600.")
+    if not 1 <= max_frames <= 200:
+        raise InvalidParameter("max_frames must be between 1 and 200.")
+
     async def op(ctx, src, info, title):
         frames = await ops.extract_frames(_octx(ctx, "extracting frames"), src, info, every_seconds=every_seconds,
-                                          max_frames=max_frames, fmt=format.lower())
+                                          max_frames=max_frames, fmt=fmt)
         if not frames:
             raise AppError("No frames could be extracted.", code="processing_failed", status_code=500)
         await ctx.stage("packaging")
@@ -370,6 +441,9 @@ async def tool_gif(request: Request, start: float = Form(0.0), duration: float =
                    file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
                    source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
                    mgr: JobManager = Depends(get_manager)):
+    if not 0.5 <= duration <= 30 or not 1 <= fps <= 30 or not 64 <= width <= 1280 or start < 0:
+        raise InvalidParameter("GIF options: start>=0, duration 0.5-30 s, fps 1-30, width 64-1280.")
+
     async def op(ctx, src, info, title):
         out = await ops.make_gif(_octx(ctx, "making GIF"), src, info, start=start, duration=duration, fps=fps, width=width)
         return await _store_with_info(ctx, out, title, "animation", "Animated GIF")
@@ -382,6 +456,9 @@ async def tool_gif(request: Request, start: float = Form(0.0), duration: float =
 async def tool_split(request: Request, clip_seconds: int = Form(30), file: Optional[UploadFile] = File(None),
                      source_job_id: Optional[str] = Form(None), source_output: Optional[str] = Form(None),
                      source_token: Optional[str] = Form(None), mgr: JobManager = Depends(get_manager)):
+    if not 5 <= clip_seconds <= 600:
+        raise InvalidParameter("clip_seconds must be between 5 and 600.")
+
     async def op(ctx, src, info, title):
         clips = await ops.split_clips(_octx(ctx, "splitting"), src, info, clip_seconds=clip_seconds)
         await ctx.stage("packaging")
@@ -428,15 +505,24 @@ async def tool_whatsapp(request: Request, file: Optional[UploadFile] = File(None
 
 @router.post("/tools/image", status_code=202, summary="Convert / resize an image (jpg, png, webp)")
 async def tool_image(request: Request, format: str = Form("jpg"), width: Optional[int] = Form(None), height: Optional[int] = Form(None),
+                     quality: Optional[int] = Form(None, description="1-100; lower = smaller file (compression)"),
                      file: Optional[UploadFile] = File(None), source_job_id: Optional[str] = Form(None),
                      source_output: Optional[str] = Form(None), source_token: Optional[str] = Form(None),
                      mgr: JobManager = Depends(get_manager)):
+    fmt = _check_image_format(format)
+    if quality is not None and not 1 <= quality <= 100:
+        raise InvalidParameter("quality must be between 1 and 100.")
+    for v in (width, height):
+        if v is not None and not 1 <= v <= 10000:
+            raise InvalidParameter("Width and height must be between 1 and 10000.")
+
     async def op(ctx, src, info, title):
         await ctx.stage("converting image")
-        out = await ops.image_convert(_octx(ctx, "converting image"), src, info, fmt=format.lower(), width=width, height=height)
-        return await _store_with_info(ctx, out, title, "image", f"Image ({format.upper()})")
+        out = await ops.image_convert(_octx(ctx, "converting image"), src, info, fmt=fmt, width=width, height=height,
+                                      quality=quality)
+        return await _store_with_info(ctx, out, title, "image", f"Image ({fmt.upper()})")
     return await _tool_job("image", request, mgr, file=file, source_job_id=source_job_id, source_output=source_output,
-                           source_token=source_token, op=op, params={"format": format, "width": width, "height": height},
+                           source_token=source_token, op=op, params={"format": fmt, "width": width, "height": height, "quality": quality},
                            expect=("image",))
 
 

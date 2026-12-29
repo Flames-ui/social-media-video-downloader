@@ -1,19 +1,36 @@
 from __future__ import annotations
 
+import time
+from typing import Optional
 from urllib.parse import urlencode
+
+from fastapi import Request
 
 from ..config import get_settings
 from ..jobs.store import Job
+from ..security.ratelimit import request_scheme_host
 from ..security.signing import make_token
 
 
-def job_view(job: Job) -> dict:
+def api_base(request: Optional[Request]) -> str:
+    """Absolute API origin for links. PUBLIC_BASE_URL wins; otherwise derived from the request.
+
+    Links must be absolute: the frontend runs on another origin (mtrends.online), so a
+    relative /api/v1/... link would resolve against the website instead of the API.
+    """
     s = get_settings()
-    base = s.public_base_url
+    if s.public_base_url:
+        return s.public_base_url
+    return request_scheme_host(request) if request is not None else ""
+
+
+def job_view(job: Job, request: Optional[Request] = None) -> dict:
+    s = get_settings()
+    base = api_base(request)
     outputs = []
     if job.status == "succeeded":
         for o in job.outputs:
-            token, exp = make_token(s.signing_secret, job.id, o["name"], min(s.download_link_ttl, max(60, int(job.expires_at - __import__("time").time()))))
+            token, exp = make_token(s.signing_secret, job.id, o["name"], min(s.download_link_ttl, max(60, int(job.expires_at - time.time()))))
             qs = urlencode({"output": o["name"], "token": token})
             outputs.append({**o, "download_url": f"{base}/api/v1/jobs/{job.id}/download?{qs}", "expires_at": exp, "token": token})
     error = None

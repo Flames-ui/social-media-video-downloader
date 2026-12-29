@@ -147,7 +147,7 @@ class JobStore:
     def expired(self, now: float) -> list[str]:
         with self._lock:
             return [r[0] for r in self._conn.execute(
-                "SELECT id FROM jobs WHERE expires_at < ? AND status != 'expired'", (now,))]
+                "SELECT id FROM jobs WHERE expires_at < ? AND status IN ('succeeded','failed','cancelled')", (now,))]
 
     def purge_old(self, older_than: float) -> int:
         with self._lock:

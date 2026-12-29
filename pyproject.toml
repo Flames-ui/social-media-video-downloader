@@ -1,6 +1,6 @@
 [project]
 name = "mtrends-media-tools"
-version = "2.0.0"
+version = "2.1.0"
 description = "MTrends Media Tools backend: secure multi-platform media download, conversion and processing API (FastAPI + yt-dlp + FFmpeg)."
 readme = "README.md"
 requires-python = ">=3.12"

@@ -47,7 +47,7 @@ A **modular monolith**: one FastAPI process that also runs the background worker
 4. **Run**: a semaphore limits concurrent jobs. The handler reports *measured* progress (bytes from yt-dlp/httpx, `out_time` from ffmpeg). When a total is unknown it reports a stage name with `progress: null`.
 5. **Store**: outputs move into storage under `<job_id>/<fixed name>` — never a client-supplied name.
 6. **Deliver**: `GET /api/v1/jobs/{id}` returns outputs with HMAC-signed, expiring links. Local storage serves with HTTP Range support; S3 redirects to a presigned URL.
-7. **Expire**: after `JOB_TTL_SECONDS` the cleanup loop deletes files and marks the job `expired`.
+7. **Expire**: `JOB_TTL_SECONDS` after a job **finishes** (not after it was created — a long queue wait no longer eats into download time) the cleanup loop deletes its files and marks it `expired`. Queued and running jobs are never expired.
 
 ## Job states
 
@@ -56,8 +56,10 @@ Failures carry `error.code` (e.g. `media_unavailable`, `authentication_required`
 
 Reliability rules:
 - **Timeout**: each job is bounded by `JOB_TIMEOUT_SECONDS`; ffmpeg is killed, yt-dlp is stopped at its next progress callback.
-- **Cancel**: `POST /jobs/{id}/cancel` sets an event; ffmpeg is killed immediately.
-- **Heartbeat/watchdog**: running jobs that stop reporting for `STALL_TIMEOUT_SECONDS` are failed.
+- **Cancel**: `POST /jobs/{id}/cancel` sets an event; ffmpeg is killed immediately. A job still `queued` is recorded as `cancelled` at once and leaves the queue.
+- **Heartbeat/watchdog**: the worker writes a heartbeat every 10 s while a job runs; jobs whose heartbeat stops for `STALL_TIMEOUT_SECONDS` are failed as `stalled`.
+- **Shutdown**: on SIGTERM running jobs get a grace period, then anything unfinished is marked `worker_shutdown` before the process exits.
+- **Single process**: an exclusive lock on `DATA_DIR/.mtrends.lock` stops a second worker/process from sharing the job DB.
 - **Restart recovery**: on start-up, jobs left `queued/running` by a dead process are marked `worker_restarted` (clients get a clear error instead of polling forever).
 
 ## How to add a platform

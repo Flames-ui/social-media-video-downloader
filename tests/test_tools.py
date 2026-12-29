@@ -252,8 +252,17 @@ def test_wrong_media_type_for_tool(client, audio_wav):
 
 
 def test_invalid_params_rejected(client, video_mp4):
-    done = wait_job(client, _submit(client, video_mp4, "rotate", {"degrees": "45"})["job_id"])
-    assert done["status"] == "failed" and done["error"]["code"] == "invalid_parameter"
+    # Invalid options are rejected before any job is created (no wasted upload processing).
+    with open(video_mp4, "rb") as fh:
+        r = client.post("/api/v1/tools/rotate", files={"file": ("a.mp4", fh)}, data={"degrees": "45"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_parameter"
+    for endpoint, data in [("normalize", {"format": "exe"}), ("audio-extract", {"format": "mp3", "bitrate": "77"}),
+                           ("frames", {"max_frames": "0"}), ("thumbnail", {"format": "bmp"}), ("gif", {"duration": "99"}),
+                           ("split", {"clip_seconds": "1"}), ("trim", {"start": "5", "end": "2"}),
+                           ("compress", {"quality": "ultra"}), ("image", {"quality": "0"})]:
+        with open(video_mp4, "rb") as fh:
+            r = client.post(f"/api/v1/tools/{endpoint}", files={"file": ("a.mp4", fh)}, data=data)
+        assert r.status_code == 422, (endpoint, r.text)
     r = client.post("/api/v1/tools/convert", files={"file": ("a.mp4", open(video_mp4, "rb"))}, data={"format": "exe"})
     assert r.status_code == 422
 

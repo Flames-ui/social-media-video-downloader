@@ -36,4 +36,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # One process: jobs run in-process (see ARCHITECTURE.md). tini forwards SIGTERM for graceful shutdown.
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*' --timeout-graceful-shutdown 20 --workers 1"]
+# Forwarded headers are handled by the app (TRUST_PROXY_HEADERS / TRUSTED_PROXY_HOPS), which reads the
+# right-most hop; uvicorn's --forwarded-allow-ips='*' trusted the client-written left-most one.
+# One worker: the job queue and DATA_DIR lock are per process (see ARCHITECTURE.md).
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT} --no-proxy-headers --timeout-graceful-shutdown 20 --workers 1"]

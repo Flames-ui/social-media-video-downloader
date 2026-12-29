@@ -72,6 +72,10 @@ class Settings:
     rate_limit_per_minute: int = 30
     rate_limit_jobs_per_hour: int = 60
     trust_proxy_headers: bool = False
+    trusted_proxy_hops: int = 1
+    max_image_pixels: int = 50_000_000
+    max_streams: int = 16
+    poll_rate_limit_per_minute: int = 240
 
     allow_generic_extractor: bool = False
     allow_direct_media_urls: bool = True
@@ -133,6 +137,10 @@ def load_settings() -> Settings:
         rate_limit_per_minute=_int("RATE_LIMIT_PER_MINUTE", 30),
         rate_limit_jobs_per_hour=_int("RATE_LIMIT_JOBS_PER_HOUR", 60),
         trust_proxy_headers=_bool("TRUST_PROXY_HEADERS", False),
+        trusted_proxy_hops=max(1, _int("TRUSTED_PROXY_HOPS", 1)),
+        max_image_pixels=max(1_000_000, _int("MAX_IMAGE_PIXELS", 50_000_000)),
+        max_streams=max(2, _int("MAX_STREAMS", 16)),
+        poll_rate_limit_per_minute=_int("POLL_RATE_LIMIT_PER_MINUTE", 240),
         allow_generic_extractor=_bool("ALLOW_GENERIC_EXTRACTOR", False),
         allow_direct_media_urls=_bool("ALLOW_DIRECT_MEDIA_URLS", True),
         ytdlp_cookies_file=os.environ.get("YTDLP_COOKIES_FILE", ""),
@@ -142,11 +150,33 @@ def load_settings() -> Settings:
         enable_legacy_routes=_bool("ENABLE_LEGACY_ROUTES", True),
         log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
     )
+    validate_settings(s)
+    return s
+
+
+MIN_SECRET_LENGTH = 32
+
+
+def validate_settings(s: Settings) -> None:
+    """Refuse unsafe configurations. In production a missing/weak secret is fatal."""
+    if s.env not in {"development", "test", "staging", "production"}:
+        raise RuntimeError("APP_ENV must be development, test, staging or production")
+    if s.is_production:
+        if s.signing_secret_is_ephemeral:
+            raise RuntimeError("SIGNING_SECRET is required when APP_ENV=production (download links must survive restarts).")
+        if len(s.signing_secret) < MIN_SECRET_LENGTH:
+            raise RuntimeError(f"SIGNING_SECRET must be at least {MIN_SECRET_LENGTH} characters in production.")
+        if "*" in s.cors_origins:
+            raise RuntimeError("CORS_ORIGINS='*' is not allowed in production; list the MTrends origins.")
+        if s.public_base_url and not s.public_base_url.startswith("https://"):
+            raise RuntimeError("PUBLIC_BASE_URL must use https:// in production.")
     if s.storage_backend not in {"local", "s3"}:
         raise RuntimeError("STORAGE_BACKEND must be 'local' or 's3'")
     if s.storage_backend == "s3" and not s.s3_bucket:
         raise RuntimeError("STORAGE_BACKEND=s3 requires S3_BUCKET")
-    return s
+    for name in ("max_download_bytes", "max_upload_bytes", "max_media_duration_seconds"):
+        if getattr(s, name) <= 0:
+            raise RuntimeError(f"{name.upper()} must be positive")
 
 
 @lru_cache(maxsize=1)

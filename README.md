@@ -55,7 +55,7 @@ curl -s -F file=@clip.mp4 -F format=mp3 localhost:8000/api/v1/tools/convert
 ## Tests
 
 ```bash
-pytest -q                          # 164 tests: security, registry, API, real FFmpeg processing, jobs
+pytest -q                          # 194 tests: security, registry, API, real FFmpeg processing, jobs, S3
 MTRENDS_LIVE=1 pytest tests/live -v  # live downloads from real platforms (network-dependent)
 ```
 

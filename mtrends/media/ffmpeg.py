@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import resource
 import shutil
 from dataclasses import dataclass
 from fractions import Fraction
@@ -22,6 +24,30 @@ from ..errors import Cancelled, InvalidFile, ProcessingFailed, ProcessingTimeout
 log = logging.getLogger("mtrends.ffmpeg")
 
 ProgressCb = Callable[[float], Awaitable[None] | None]
+
+
+def _limits(max_file_bytes: int, cpu_seconds: int):
+    """preexec_fn for media subprocesses: lower priority, cap any single output file's size and CPU time.
+
+    Only async-signal-safe calls (setrlimit/nice); no Python locks are taken.
+    """
+    def apply() -> None:  # pragma: no cover - runs in the child
+        try:
+            os.nice(5)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (max_file_bytes, max_file_bytes))
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 5))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except (OSError, ValueError):
+            pass
+    return apply
+
+
+def subprocess_limits(timeout: float):
+    s = get_settings()
+    # an output can legitimately be bigger than its input (e.g. WAV from MP3); 4x the larger cap is generous
+    max_file = 4 * max(s.max_download_bytes, s.max_upload_bytes) + 64 * 1024 * 1024
+    cpu = int(timeout * max(1, s.ffmpeg_threads) * 2) + 30
+    return _limits(max_file, cpu)
 
 
 def ffmpeg_available() -> bool:
@@ -77,7 +103,8 @@ IMAGE_CODECS = {"png", "mjpeg", "gif", "webp", "bmp", "jpeg2000", "tiff"}
 async def probe(path: Path, timeout: float = 30) -> MediaInfo:
     s = get_settings()
     cmd = [s.ffprobe_bin, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "--", str(path)]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                preexec_fn=subprocess_limits(timeout))  # nosec B603 - argv list, no shell
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
@@ -87,8 +114,13 @@ async def probe(path: Path, timeout: float = 30) -> MediaInfo:
     if proc.returncode != 0:
         log.info("ffprobe rejected file: %s", err.decode(errors="replace")[:300])
         raise InvalidFile("The file could not be read as media.")
-    data = json.loads(out or b"{}")
+    try:
+        data = json.loads(out or b"{}")
+    except ValueError:
+        raise InvalidFile("The file could not be read as media.") from None
     streams = data.get("streams", [])
+    if len(streams) > s.max_streams:
+        raise InvalidFile(f"The file has too many streams ({len(streams)}); the limit is {s.max_streams}.")
     fmt = data.get("format", {})
     v = next((x for x in streams if x.get("codec_type") == "video" and not (x.get("disposition") or {}).get("attached_pic")), None)
     a = next((x for x in streams if x.get("codec_type") == "audio"), None)
@@ -114,6 +146,8 @@ async def probe(path: Path, timeout: float = 30) -> MediaInfo:
         if not aspect and width and height:
             fr = Fraction(width, height)
             aspect = f"{fr.numerator}:{fr.denominator}"
+    if width and height and width * height > s.max_image_pixels:
+        raise InvalidFile("The picture size is too large to process safely.")
     return MediaInfo(
         format_name=fmt_name,
         duration=round(duration, 3) if duration else None,
@@ -146,7 +180,8 @@ async def run_ffmpeg(
     s = get_settings()
     timeout = timeout or s.job_timeout_seconds
     cmd = [s.ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats", *args]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                preexec_fn=subprocess_limits(timeout))  # nosec B603 - argv list, no shell
 
     stderr_buf = bytearray()
 
@@ -190,12 +225,20 @@ async def run_ffmpeg(
             if canceller in done:
                 raise Cancelled("The job was cancelled.")
             raise ProcessingTimeout("Processing took longer than the allowed time.")
+        # Process exited by itself: its pipes hit EOF, so the readers finish promptly. A Cancelled
+        # raised by a progress callback surfaces here.
         await readers
     finally:
         canceller.cancel()
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+        if not readers.done():
+            readers.cancel()
+            try:
+                await readers
+            except BaseException:  # noqa: BLE001 - the primary error is already propagating
+                pass
     if proc.returncode != 0:
         log.warning("ffmpeg failed (%s): %s", proc.returncode, stderr_buf.decode(errors="replace")[-1500:])
         raise ProcessingFailed("Media processing failed. The file may be damaged or the options unsupported.")

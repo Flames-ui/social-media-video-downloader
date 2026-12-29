@@ -2,16 +2,19 @@
 
 The service is one container: FastAPI + in-process workers + FFmpeg. It needs a **persistent disk** for `/data` (job DB and files) unless you use S3 storage.
 
-**Sizing**: at least 1 vCPU / 1 GB RAM for light use; 2 vCPU / 2 GB recommended (`MAX_CONCURRENT_JOBS=2`). Free tiers with 512 MB RAM that sleep are not suitable for video processing.
+**Sizing**: at least 1 vCPU / 2 GB RAM with `MAX_CONCURRENT_JOBS=1`; 2 vCPU / 4 GB for `MAX_CONCURRENT_JOBS=2`. Instances with 512 MB RAM (Render free and `starter`) are not suitable for video processing.
 
-> Run **one instance** (one Uvicorn worker). Job state and rate limits live in that process; see ARCHITECTURE.md "Scaling path" before scaling out.
+> Run **one instance** (one Uvicorn worker). Job state and rate limits live in that process; a second process on the same `DATA_DIR` refuses to start (`DataDirLocked`). See ARCHITECTURE.md before scaling out.
+
+> **Production start-up checks**: with `APP_ENV=production` the app exits at start-up if `SIGNING_SECRET` is missing or shorter than 32 characters, `CORS_ORIGINS` is `*`, or `PUBLIC_BASE_URL` is not https.
 
 ## Option A — Render (Blueprint)
 
 `render.yaml` is ready. It uses the Dockerfile (Render's native Python runtime cannot `apt-get install ffmpeg`).
 
 1. Render dashboard → **New → Blueprint** → pick this repo.
-2. Confirm the plan (starter or above) and the 10 GB disk at `/data`.
+2. Confirm the plan (`standard` — 1 CPU / 2 GB — or above; `starter` has 512 MB RAM) and the 10 GB disk at `/data`.
+   `TRUSTED_PROXY_HOPS=1` matches Render's proxy. If you put Cloudflare (orange-cloud proxy) in front, set it to `2`.
 3. `SIGNING_SECRET` is generated automatically. Adjust `CORS_ORIGINS` if your frontend domain differs.
 4. Deploy. Health check: `/health`. Then open `https://<service>.onrender.com/ready` — every check should be `true`.
 5. Optional: add a custom domain (e.g. `api.mtrends.online`) and set `PUBLIC_BASE_URL` to it.
@@ -40,12 +43,10 @@ Any platform that builds a Dockerfile works. Requirements: a persistent volume m
 
 ## Storage
 - **local** (default): files under `/data/storage`, served by the API with Range support.
-- **s3**: install boto3 (`pip install boto3`, or add it to `requirements.txt` before building), set `STORAGE_BACKEND=s3`, `S3_BUCKET`, `S3_ENDPOINT_URL` (for R2/B2/MinIO), `S3_REGION` and AWS credentials. Downloads redirect to presigned URLs. Add a bucket lifecycle rule deleting objects after 1 day as a safety net.
+- **s3**: verified against a local S3-compatible server (`tests/test_storage_s3.py`); run that test against your real bucket with `S3_TEST_ENDPOINT`/`S3_TEST_BUCKET` before launch. Install boto3 (`pip install boto3`, or add it to `requirements.txt` before building), set `STORAGE_BACKEND=s3`, `S3_BUCKET`, `S3_ENDPOINT_URL` (for R2/B2/MinIO), `S3_REGION` and AWS credentials. Downloads redirect to presigned URLs. Add a bucket lifecycle rule deleting objects after 1 day as a safety net.
 
 ## Frontend integration (mtrends.online)
-- Set `CORS_ORIGINS` to the frontend origins.
-- Use `/api/v1/platforms` to decide which download tools to show, `/api/v1/tools` for the tool catalogue.
-- Pattern: POST → 202 job → poll `GET /jobs/{id}` every 1–2 s → show `progress` (or indeterminate when `null`) → link `outputs[].download_url`.
+See **FRONTEND-INTEGRATION.md**.
 
 ## Operations
 - **Logs**: stdout, one line per request with `rid=<request id>`; errors include the same id shown to users.

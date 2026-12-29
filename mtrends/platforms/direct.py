@@ -38,7 +38,11 @@ async def stream_to_file(url: str, dest_stem: Path, *, on_progress: Optional[Pro
         length = int(resp.headers.get("content-length") or 0) or None
         if length and length > max_bytes:
             raise TooLarge("The media is larger than the allowed download size.")
-        ext = CT_EXT.get(ctype) or Path(urlsplit(str(resp.url)).path).suffix.lstrip(".").lower() or "bin"
+        ext = CT_EXT.get(ctype) or Path(urlsplit(str(resp.url)).path).suffix.lstrip(".").lower()
+        # The extension becomes part of a stored file name: only accept known media extensions.
+        allowed = MEDIA_EXTS | {"jpg", "jpeg", "png", "webp", "gif"}
+        if ext not in allowed:
+            ext = {"video": "mp4", "audio": "mp3", "image": "jpg"}.get(expect[0], "bin")
         tmp = dest_stem.with_suffix(".part")
         total = 0
         first = b""
