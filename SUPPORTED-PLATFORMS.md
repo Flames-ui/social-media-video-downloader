@@ -30,7 +30,7 @@ The API exposes the same data at `GET /api/v1/platforms`.
 - For `requires_authorized_authentication`, `official_api_only` and `unsupported`, show the note — never a working-looking button.
 
 ## Monitoring without GitHub Actions
-Platforms break without warning, so re-check them on a schedule. Any machine with Python and FFmpeg works (a cheap VPS cron, or a Render Cron Job built from this repo):
+Platforms break without warning, so re-check them on a schedule. On the Oracle server the weekly `mtrends-api-update.timer` already rebuilds with the newest yt-dlp; for a daily live check, add a cron entry on the same server:
 
 ```bash
 # daily at 06:00: update yt-dlp in a scratch venv, run the live suite, ping a dead-man's switch only on success

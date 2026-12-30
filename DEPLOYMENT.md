@@ -8,13 +8,15 @@ The service is one container: FastAPI + in-process workers + FFmpeg. It needs a 
 
 > **Production start-up checks**: with `APP_ENV=production` the app exits at start-up if `SIGNING_SECRET` is missing or shorter than 32 characters, `CORS_ORIGINS` is `*`, or `PUBLIC_BASE_URL` is not https.
 
-## Option A — Cloudflare Containers (production for mtrends.online)
+## Option A — Oracle Cloud Always Free (production for mtrends.online, $0)
 
-The production setup is the `mtrends-media-api` Worker in **Flames-ui/meta-trends** (`workers/media-api/`). It owns `api.mtrends.online`, keeps job records in D1, serves finished files straight from R2, and starts this image as a Cloudflare Container (one instance, `standard-2`: 1 vCPU, 6 GiB, 12 GB disk). Full steps, costs and limits: `workers/media-api/README.md` in that repo.
+One Always Free Arm server (2 OCPU / 12 GB) runs `docker-compose.yml` (this API + Caddy for HTTPS).
+Files stay on the server's disk and expire after an hour. Step-by-step: **[deploy/oracle/README.md](deploy/oracle/README.md)**;
+one-command install: `deploy/oracle/install.sh`; why this host: [FREE-HOSTING-RESEARCH.md](FREE-HOSTING-RESEARCH.md).
 
-Requirements: Workers Paid plan (Containers), R2 enabled, Docker (or a compatible builder) on the machine that runs `wrangler deploy`, because Wrangler builds this Dockerfile and pushes it to Cloudflare's registry.
-
-The Worker passes these variables when it starts the container: `APP_ENV=production`, `STORAGE_BACKEND=r2http`, `R2_GATEWAY_URL=http://media-r2.internal`, `PUBLIC_BASE_URL=https://api.mtrends.online`, `TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXY_HOPS=1`, `MAX_CONCURRENT_JOBS=1`, and the secrets `SIGNING_SECRET` and `INTERNAL_TOKEN` (Worker secrets, never in git).
+> The earlier Cloudflare Containers setup (`workers/media-api` in Flames-ui/meta-trends) needs the
+> Workers Paid plan and R2, so it is **not used**. The site calls `https://api.mtrends.online`
+> directly, which this server answers.
 
 ## Option B — Any VPS with Docker (Hetzner, DigitalOcean, Contabo, …)
 

@@ -1,5 +1,7 @@
-# Replace api.mtrends.online with your API hostname. Caddy obtains TLS certificates automatically.
-api.mtrends.online {
+# API_HOST (set in .env, default api.mtrends.online) is the public hostname. Caddy obtains TLS
+# certificates automatically; the hostname's DNS record must point straight at this server
+# (Cloudflare: "DNS only", grey cloud — see deploy/oracle/README.md).
+{$API_HOST:api.mtrends.online} {
     encode gzip
     request_body {
         max_size 2100MB

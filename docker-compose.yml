@@ -2,7 +2,10 @@
 # Usage: cp .env.example .env && edit, then: docker compose up -d --build
 services:
   api:
-    build: .
+    build:
+      context: .
+      args:
+        YTDLP_LATEST: "${YTDLP_LATEST:-0}"
     restart: unless-stopped
     env_file: .env
     environment:
@@ -14,7 +17,7 @@ services:
       - "8000"
     read_only: true
     tmpfs:
-      - /tmp:size=256m
+      - /tmp:size=512m
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -22,7 +25,7 @@ services:
       resources:
         limits:
           cpus: "2.0"
-          memory: 2g
+          memory: ${API_MEMORY_LIMIT:-2g}
     stop_grace_period: 30s
 
   caddy:
@@ -31,6 +34,8 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    environment:
+      API_HOST: "${API_HOST:-api.mtrends.online}"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
