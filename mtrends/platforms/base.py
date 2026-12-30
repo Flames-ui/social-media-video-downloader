@@ -65,6 +65,9 @@ class DownloadRequest:
     quality: str = "best"        # best | 2160 | 1440 | 1080 | 720 | 480 | 360 | 240
     audio_format: str = "mp3"
     format_id: Optional[str] = None
+    # Formats already tried whose file failed verification; the next attempt picks a different one
+    # (another quality, or the same quality from another CDN, as TikTok offers).
+    avoid_formats: tuple[str, ...] = ()
 
 
 @dataclass
@@ -73,6 +76,7 @@ class DownloadResult:
     title: str
     ext: str
     mime: str
+    format_id: Optional[str] = None  # yt-dlp's chosen format (e.g. "137+140"), when known
 
 
 class PlatformAdapter(ABC):

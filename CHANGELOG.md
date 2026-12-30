@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.4.1 — 2026-12-30 — Format fallback and job diagnostics
+
+- Video downloads whose file fails the FFprobe check (a CDN answering with a web page or a broken file) are
+  retried with a different format, up to 3 formats, before the job fails with `invalid_output`. The same
+  quality from a second CDN counts as a different format (TikTok offers `-0`/`-1` variants). An explicit
+  `format_id` is never swapped. The job stage shows `retrying with another format` while this happens.
+- Failed jobs now keep their safe error details (`upstream_status`, `upstream_reason`, `extractor`,
+  `upstream_code`, `output_looks_like`, `output_kb`, `formats_tried`) in `error.details`. Previously only
+  synchronous errors carried them, so production job failures could not be diagnosed without server logs.
+- `upstream_reason` covers more cases (`geo_restricted`, `forbidden`, `no_formats`, `format_unavailable`,
+  `platform_error`) and is `unclassified` instead of missing. Raw yt-dlp messages are still never returned.
+
 ## 2.4.0 — Render Free readiness
 
 - Conservative defaults for 512 MB / 0.1 CPU: 1 job at a time, queue 5, 1 active job per IP, 100 MB downloads,

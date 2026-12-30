@@ -1,7 +1,10 @@
 """Versioned public API: /api/v1/..."""
 from __future__ import annotations
 
+import dataclasses
+
 import asyncio
+import logging
 import hmac
 import re
 import time
@@ -15,7 +18,7 @@ from fastapi.responses import JSONResponse
 
 from ..config import get_settings
 from ..context import current_request_id
-from ..errors import AppError, InvalidParameter, NotFound
+from ..errors import AppError, InvalidParameter, NotFound, ProcessingFailed
 from ..jobs.manager import JobContext, JobManager
 from ..media import operations as ops
 from ..media.ffmpeg import MediaInfo
@@ -33,6 +36,7 @@ from .streaming import LifecycleResponse
 from .uploads import resolve_source
 from .views import job_view
 
+log = logging.getLogger("mtrends.api")
 router = APIRouter(prefix="/api/v1", responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse},
                                                 413: {"model": ErrorResponse}, 415: {"model": ErrorResponse},
                                                 422: {"model": ErrorResponse}, 429: {"model": ErrorResponse},
@@ -249,6 +253,9 @@ def gateway_job_id(request: Request) -> Optional[str]:
     return jid
 
 
+MAX_FORMAT_ATTEMPTS = 3
+
+
 @router.post("/media/download", status_code=202, summary="Start a download job", dependencies=[Depends(job_rate_limit)])
 async def download(body: DownloadRequestModel, request: Request, mgr: JobManager = Depends(get_manager)):
     wanted = gateway_job_id(request)
@@ -268,9 +275,27 @@ async def download(body: DownloadRequestModel, request: Request, mgr: JobManager
 
     async def handler(ctx: JobContext):
         await ctx.stage("fetching media information")
-        res = await adapter.download(req, ctx.work_dir, on_progress=ctx.progress, cancel_event=ctx.cancel_event)
-        await ctx.stage("verifying file")
-        info = await verify_download(res.path, body.mode)
+        attempt_req, tried = req, []
+        while True:
+            res = await adapter.download(attempt_req, ctx.work_dir, on_progress=ctx.progress, cancel_event=ctx.cancel_event)
+            await ctx.stage("verifying file")
+            try:
+                info = await verify_download(res.path, body.mode)
+                break
+            except ProcessingFailed as exc:
+                # A CDN can hand back a page or a broken file for one format while another format (or the same
+                # quality from a second CDN) is fine. Try up to MAX_FORMAT_ATTEMPTS different formats, then fail.
+                if (exc.code != "invalid_output" or body.mode == "thumbnail" or req.format_id or not res.format_id
+                        or len(tried) + 1 >= MAX_FORMAT_ATTEMPTS):
+                    exc.details = {**(exc.details or {}), "formats_tried": len(tried) + 1}
+                    raise
+                tried.append(res.format_id)
+                log.info("job output failed verification (format %s); trying another format", res.format_id)
+                for p in ctx.work_dir.iterdir():
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+                attempt_req = dataclasses.replace(req, avoid_formats=tuple(tried))
+                await ctx.stage("retrying with another format")
         name = f"{'thumbnail' if body.mode == 'thumbnail' else 'media'}.{res.ext}"
         label = {"audio": f"Audio ({res.ext.upper()})", "thumbnail": "Thumbnail"}.get(body.mode, f"Video ({res.ext.upper()})")
         ctx.add_output(res.path, name=name, filename=f"{clean_title(res.title)}.{res.ext}", mime=res.mime, label=label,

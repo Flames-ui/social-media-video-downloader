@@ -111,6 +111,15 @@ class JobContext:
 Handler = Callable[[JobContext], Awaitable[Optional[dict]]]
 
 
+def safe_details(details: dict) -> dict:
+    """Error details kept on a failed job: short scalar values only (they are shown to the client)."""
+    out: dict = {}
+    for k, v in list((details or {}).items())[:12]:
+        if isinstance(k, str) and len(k) <= 40 and (isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 80)):
+            out[k] = v
+    return out
+
+
 def memory_pressure_error() -> Busy:
     return Busy("The server is low on memory right now. Please try again in a minute.", code="memory_pressure",
                 details={"retry_after": 30})
@@ -395,7 +404,11 @@ class JobManager:
             await self._stop_job_processes(job_id)
             await asyncio.to_thread(self.storage.delete_job, job_id)
             reason = self._aborts.get(job_id) or exc
-            self._finish(job_id, status="failed", stage=None, error_code=reason.code, error_message=reason.message)
+            extra = {}
+            if reason.details:
+                job = self.store.get(job_id)
+                extra["meta"] = {**(job.meta if job else {}), "error_details": safe_details(reason.details)}
+            self._finish(job_id, status="failed", stage=None, error_code=reason.code, error_message=reason.message, **extra)
         except asyncio.CancelledError:
             procs.terminate_sync(job_id, self.settings.process_kill_grace_seconds)
             self.storage.delete_job(job_id)

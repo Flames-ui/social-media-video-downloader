@@ -114,7 +114,12 @@ _REASONS = (  # (substring in yt-dlp's message, safe public reason token)
     ("unable to download json", "api_fetch_failed"), ("unable to download", "fetch_failed"),
     ("unable to extract", "page_layout_changed"), ("no video could be found", "no_video_in_post"),
     ("drm", "drm"), ("timed out", "timeout"), ("ssl", "tls_error"), ("connection", "connection_error"),
+    ("geo", "geo_restricted"), ("in your country", "geo_restricted"), ("forbidden", "forbidden"),
+    ("no video formats", "no_formats"), ("requested format is not available", "format_unavailable"),
+    (" said:", "platform_error"), ("unable to", "fetch_failed"),
 )
+_EXTRACTOR_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9:_]{1,30})\]")
+_PLATFORM_CODE_RE = re.compile(r"\b(DM\d{3})\b")
 
 
 def upstream_hint(msg: str) -> dict:
@@ -126,8 +131,13 @@ def upstream_hint(msg: str) -> dict:
     if m:
         out["upstream_status"] = int(m.group(1))
     reason = next((tok for key, tok in _REASONS if key in low), None)
-    if reason:
-        out["upstream_reason"] = reason
+    out["upstream_reason"] = reason or "unclassified"
+    m = _EXTRACTOR_RE.search(msg)
+    if m:
+        out["extractor"] = m.group(1)
+    m = _PLATFORM_CODE_RE.search(msg)
+    if m:
+        out["upstream_code"] = m.group(1)
     return out
 
 
@@ -344,6 +354,9 @@ class YtDlpAdapter(PlatformAdapter):
             raise InvalidParameter(f"quality must be 'best' or one of {', '.join(QUALITIES)}.")
         # Only protocols yt-dlp downloads natively in Python (no rtmp/rtsp/mms/f4m handed to ffmpeg).
         safe = "[protocol!*=rtmp][protocol!*=rtsp][protocol!*=mms][protocol!=f4m][protocol!=ism]"
+        for fid in req.avoid_formats:
+            if FORMAT_ID_RE.match(fid):
+                safe += "".join(f"[format_id!={part}]" for part in fid.split("+"))
         sel = "/".join(_add_filter(part, safe) for part in sel.split("/"))
         if has_ffmpeg:
             extra["merge_output_format"] = "mp4/mkv"
@@ -426,7 +439,8 @@ class YtDlpAdapter(PlatformAdapter):
         if path.stat().st_size > s.max_download_bytes:
             raise TooLarge("The media is larger than the allowed download size.")
         ext = path.suffix.lstrip(".").lower()
-        return DownloadResult(path=path, title=info.get("title") or "media", ext=ext, mime=MIME.get(ext, "application/octet-stream"))
+        return DownloadResult(path=path, title=info.get("title") or "media", ext=ext, mime=MIME.get(ext, "application/octet-stream"),
+                              format_id=str(info.get("format_id")) if info.get("format_id") else None)
 
     async def download(self, req: DownloadRequest, work_dir: Path, *, on_progress: ProgressCb,
                        cancel_event: asyncio.Event) -> DownloadResult:

@@ -21,9 +21,10 @@ def test_vimeo_player_url(url, expected):
 
 def test_upstream_hint_is_safe_summary():
     h = upstream_hint("ERROR: [Tumblr] 1: Unable to download webpage: HTTP Error 403: Forbidden (caused by <HTTPError 403 at 10.0.0.1>)")
-    assert h == {"upstream_status": 403, "upstream_reason": "webpage_fetch_failed"}
+    assert h == {"upstream_status": 403, "upstream_reason": "webpage_fetch_failed", "extractor": "Tumblr"}
+    assert "10.0.0.1" not in str(h)
     assert upstream_hint("Sign in to confirm you're not a bot")["upstream_reason"] == "bot_check"
-    assert upstream_hint("something odd") == {}
+    assert upstream_hint("something odd") == {"upstream_reason": "unclassified"}
 
 
 def test_youtube_clients_passed_to_ytdlp():

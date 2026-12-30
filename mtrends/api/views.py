@@ -37,7 +37,7 @@ def job_view(job: Job, request: Optional[Request] = None) -> dict:
     if job.status in ("failed", "cancelled", "expired"):
         code = job.error_code or job.status
         msg = job.error_message or ("This job's files have expired." if job.status == "expired" else "The job did not complete.")
-        error = {"code": code, "message": msg, "details": {}}
+        error = {"code": code, "message": msg, "details": dict((job.meta or {}).get("error_details") or {})}
     return {
         "job_id": job.id,
         "kind": job.kind,
@@ -53,7 +53,7 @@ def job_view(job: Job, request: Optional[Request] = None) -> dict:
         "finished_at": job.finished_at,
         "expires_at": job.expires_at,
         "outputs": outputs,
-        "meta": job.meta,
+        "meta": {k: v for k, v in (job.meta or {}).items() if k != "error_details"},
         "error": error,
         "status_url": f"{base}/api/v1/jobs/{job.id}",
     }
