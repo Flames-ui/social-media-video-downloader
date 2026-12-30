@@ -87,6 +87,12 @@ def classify_error(exc: Exception) -> Exception:
         return UnsupportedPlatform("This link is not a supported media page.")
     if "drm" in low:
         return MediaUnavailable("This media is DRM-protected and cannot be downloaded.", code="drm_protected")
+    if "not a bot" in low:
+        # yt-dlp's bot-check text also says "Sign in ... cookies ... authentication", so it must be matched
+        # before the private/sign-in branch or a public video is reported as private.
+        return MediaUnavailable(
+            "YouTube is refusing downloads from this server (bot verification). Try another video host for now.",
+        )
     if any(k in low for k in ("private", "sign in", "log in", "login", "logged-in", "cookies", "authentication", "members-only", "confirm your age", "age-restricted")):
         return AuthRequired("This media is private or needs a signed-in account, so it cannot be downloaded.")
     if any(k in low for k in ("in your country", "geo restrict", "geo-restrict", "blocked it in your country")):
