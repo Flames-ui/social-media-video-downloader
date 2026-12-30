@@ -14,7 +14,9 @@ from .base import PlatformAdapter, SupportStatus as S
 from .direct import DirectMediaAdapter, OpenGraphVideoAdapter
 from .ytdlp_adapter import YtDlpAdapter
 
-LIVE_TEST_DATE = "2026-12-29"
+# Latest live production test against https://api.mtrends.online (Render). Evidence:
+# Flames-ui/meta-trends docs/media-tools/PRODUCTION-PLATFORM-TEST-2026-12-30.md and SUPPORTED-PLATFORMS.md.
+LIVE_TEST_DATE = "2026-12-30"
 
 
 class PlatformRegistry:
@@ -50,45 +52,62 @@ class PlatformRegistry:
 def build_registry() -> PlatformRegistry:
     r = PlatformRegistry()
     y = YtDlpAdapter
+    T = LIVE_TEST_DATE
     r.register(y(id="youtube", name="YouTube", domains=("youtube.com", "youtu.be", "youtube-nocookie.com"),
-                 extractors=("youtube",), status=S.TESTED, last_verified=LIVE_TEST_DATE, tool_slug="youtube-downloader",
-                 notes="Public videos and Shorts. YouTube frequently blocks data-centre IP addresses ('confirm you're not a bot'); "
-                       "reliability depends on the server's IP reputation. Private, members-only and age-restricted videos are refused.",
+                 extractors=("youtube",), status=S.EXPERIMENTAL, last_verified=T, tool_slug="youtube-downloader",
+                 notes="Production test 2026-12-30: 3 of 3 public links refused from the Render server (authentication_required, "
+                       "media_unavailable). YouTube blocks many data-centre IP addresses. Not offered on mtrends.online.",
                  auth_note="Age-restricted or members-only content is refused unless the operator supplies cookies for an account authorized to view it (YTDLP_COOKIES_FILE)."))
-    r.register(y(id="tiktok", name="TikTok", domains=("tiktok.com",), extractors=("tiktok",), status=S.TESTED, last_verified=LIVE_TEST_DATE, 
-                 tool_slug="tiktok-downloader", notes="Public videos. Photo slideshows are not supported. TikTok may block some server IPs."))
+    r.register(y(id="tiktok", name="TikTok", domains=("tiktok.com",), extractors=("tiktok",), status=S.LIMITED, last_verified=T,
+                 tool_slug="tiktok-downloader",
+                 notes="Production test 2026-12-30: audio (MP3) of a public video passed; the video file failed the output check twice "
+                       "(invalid_output), so only audio is offered. Photo slideshows are not supported."))
     r.register(y(id="instagram", name="Instagram", domains=("instagram.com", "instagr.am"), extractors=("instagram",),
-                 status=S.LIMITED, last_verified=LIVE_TEST_DATE, tool_slug="instagram-downloader",
-                 notes="A public post downloaded without login in testing, but Instagram usually demands a logged-in session for reels and posts from server IPs. Expect frequent refusals.",
+                 status=S.LIMITED, last_verified=T, tool_slug="instagram-downloader",
+                 notes="Production test 2026-12-30: a public Reel and an older public video post downloaded as MP4 without login (3 of 3). "
+                       "Audio not tested. Instagram may still demand login from server IPs at busy times; private accounts and Stories are refused.",
                  auth_note="Works only for content visible without login, or with operator-supplied cookies of an authorized account."))
     r.register(y(id="facebook", name="Facebook", domains=("facebook.com", "fb.watch", "fb.com"), extractors=("facebook",),
-                 status=S.TESTED, last_verified=LIVE_TEST_DATE, tool_slug="facebook-downloader",
-                 notes="Public videos and reels only. Group, private and friends-only videos are refused."))
-    r.register(y(id="x", name="X (Twitter)", domains=("x.com", "twitter.com"), extractors=("twitter",), status=S.EXPERIMENTAL,
+                 status=S.TESTED, last_verified=T, tool_slug="facebook-downloader",
+                 notes="Production test 2026-12-30: a public Watch video passed as MP4 and MP3. Group, private and friends-only videos are refused."))
+    r.register(y(id="x", name="X (Twitter)", domains=("x.com", "twitter.com"), extractors=("twitter",), status=S.LIMITED, last_verified=T,
                  tool_slug="x-video-downloader",
-                 notes="Implemented; not live-verified (no stable public test post with video was available). Some posts need login; those are refused."))
-    r.register(y(id="reddit", name="Reddit", domains=("reddit.com", "redd.it"), extractors=("reddit",), status=S.AUTH_REQUIRED, last_verified=LIVE_TEST_DATE, 
-                 tool_slug="reddit-downloader", notes="In testing Reddit demanded account authentication from a server IP. Works only with operator-supplied cookies of an authorized account.",
+                 notes="Production test 2026-12-30: a public post passed as video (delivered as MKV, 1080p-240p offered) and as MP3. "
+                       "Protected and sensitive-media posts need login and are refused."))
+    r.register(y(id="reddit", name="Reddit", domains=("reddit.com", "redd.it"), extractors=("reddit",), status=S.AUTH_REQUIRED, last_verified=T,
+                 tool_slug="reddit-downloader", notes="Production test 2026-12-30: Reddit demanded account authentication from the server IP. Works only with operator-supplied cookies of an authorized account.",
                  auth_note="Set YTDLP_COOKIES_FILE to cookies of an account you are authorized to use."))
-    r.register(y(id="vimeo", name="Vimeo", domains=("vimeo.com",), extractors=("vimeo",), status=S.AUTH_REQUIRED, last_verified=LIVE_TEST_DATE, 
-                 notes="In testing Vimeo required a logged-in session even for a public video. Private or password-protected videos are always refused.",
+    r.register(y(id="vimeo", name="Vimeo", domains=("vimeo.com",), extractors=("vimeo",), status=S.AUTH_REQUIRED, last_verified=T,
+                 tool_slug="vimeo-downloader",
+                 notes="Production test 2026-12-30: Vimeo required a logged-in session even for a public video. Private or password-protected videos are always refused.",
                  auth_note="Set YTDLP_COOKIES_FILE to cookies of an account you are authorized to use."))
     r.register(y(id="dailymotion", name="Dailymotion", domains=("dailymotion.com", "dai.ly"), extractors=("dailymotion",),
-                 status=S.TESTED, last_verified=LIVE_TEST_DATE, notes="Public videos."))
-    r.register(y(id="twitch", name="Twitch", domains=("twitch.tv",), extractors=("twitch",), status=S.TESTED, last_verified=LIVE_TEST_DATE, 
-                 notes="Tested with a clip. Clips and past broadcasts (VODs). Live streams are refused. Subscriber-only VODs are refused."))
+                 status=S.EXPERIMENTAL, last_verified=T, tool_slug="dailymotion-downloader",
+                 notes="Production test 2026-12-30: 2 of 2 public videos failed analysis (extraction_failed). Not offered on mtrends.online."))
+    r.register(y(id="twitch", name="Twitch", domains=("twitch.tv",), extractors=("twitch",), status=S.TESTED, last_verified=T,
+                 tool_slug="twitch-downloader",
+                 notes="Production test 2026-12-30: a public clip passed as MP4 and M4A (clips.twitch.tv and twitch.tv/clip links). "
+                       "Past broadcasts (VODs) not tested. Live streams and subscriber-only VODs are refused."))
     r.register(y(id="pinterest", name="Pinterest", domains=("pinterest.com", "pin.it"), extractors=("pinterest",),
-                 status=S.EXPERIMENTAL, notes="Video pins only."))
+                 status=S.LIMITED, last_verified=T, tool_slug="pinterest-downloader",
+                 notes="Production test 2026-12-30: a public video pin passed as MP4 (1440p-360p offered) and MP3. "
+                       "A pin.it short link failed (media_unavailable); use full pinterest.com/pin/ links. Video pins only."))
     r.register(y(id="soundcloud", name="SoundCloud", domains=("soundcloud.com",), extractors=("soundcloud",),
-                 status=S.TESTED, last_verified=LIVE_TEST_DATE, notes="Public tracks that the artist made streamable (audio only). Go+ (paid) tracks are refused.", supports_audio=True))
+                 status=S.LIMITED, last_verified=T, tool_slug="soundcloud-downloader",
+                 notes="Production test 2026-12-30: a public track passed as the original stream (M4A) and MP3. Single tracks only; "
+                       "playlists not offered. Go+ (paid) and private tracks are refused.", supports_audio=True))
     r.register(y(id="bilibili", name="Bilibili", domains=("bilibili.com", "b23.tv"), extractors=("bili",),
-                 status=S.EXPERIMENTAL, notes="Public videos; higher qualities may need login."))
+                 status=S.LIMITED, last_verified=T, tool_slug="bilibili-downloader",
+                 notes="Production test 2026-12-30: a public video passed as MP4 (720p, 480p, 360p offered without login). Higher qualities need login and are not offered."))
     r.register(y(id="streamable", name="Streamable", domains=("streamable.com",), extractors=("streamable",),
-                 status=S.TESTED, last_verified=LIVE_TEST_DATE, notes="Public videos."))
-    r.register(y(id="tumblr", name="Tumblr", domains=("tumblr.com",), extractors=("tumblr",), status=S.EXPERIMENTAL,
-                 notes="Public video posts."))
+                 status=S.TESTED, last_verified=T, tool_slug="streamable-downloader",
+                 notes="Production test 2026-12-30: a public video passed as MP4 (720p, 360p offered). Audio not tested (the test video had none)."))
+    r.register(y(id="tumblr", name="Tumblr", domains=("tumblr.com",), extractors=("tumblr",), status=S.EXPERIMENTAL, last_verified=T,
+                 tool_slug="tumblr-downloader",
+                 notes="Production test 2026-12-30: a public video post failed analysis (extraction_failed). Not offered on mtrends.online."))
     r.register(y(id="linkedin", name="LinkedIn", domains=("linkedin.com",), extractors=("linkedin",), status=S.EXPERIMENTAL,
-                 notes="Public video posts only; most LinkedIn content requires login and is refused."))
+                 tool_slug="linkedin-downloader",
+                 notes="Not live-tested. Public video posts only; most LinkedIn content requires login and is refused."))
     r.register(OpenGraphVideoAdapter(id="pingtop", name="PingTop", domains=("ping.top", "pingtop.com"),
                                      notes="Share links that publish an og:video tag. Carried over from the original pingtop_handler.py."))
     r.register(_Unsupported("snapchat", "Snapchat", ("snapchat.com",), "No reliable open-source extraction method; not offered."))

@@ -78,10 +78,10 @@ class DirectMediaAdapter(PlatformAdapter):
     id = "direct"
     name = "Direct media link"
     status = SupportStatus.TESTED
-    last_verified = "2026-12-29"
+    last_verified = "2026-12-30"  # production test: .mp4 and .mp3 links passed
     notes = "Public URLs that point straight at an audio/video file (e.g. .mp4, .mp3). Type is verified from the file's bytes."
     supports_thumbnail = False
-    tool_slug = "video-downloader"
+    tool_slug = "direct-video-downloader"
 
     def matches(self, url: str) -> bool:
         if not get_settings().allow_direct_media_urls:

@@ -63,3 +63,30 @@ def test_duplicate_registration_rejected():
 ])
 def test_error_classification(msg, code):
     assert classify_error(Exception(msg)).code == code
+
+
+# Status and date of every platform after the production test of 2026-12-30 against https://api.mtrends.online
+# (Flames-ui/meta-trends docs/media-tools/PRODUCTION-PLATFORM-TEST-2026-12-30.md). The website's registry
+# (src/config/media-tools.ts) publishes exactly the supported_* platforms; change both together after a new test.
+PRODUCTION_STATUS = {
+    "youtube": ("experimental", "2026-12-30"), "tiktok": ("supported_with_limitations", "2026-12-30"),
+    "instagram": ("supported_with_limitations", "2026-12-30"), "facebook": ("supported_tested", "2026-12-30"),
+    "x": ("supported_with_limitations", "2026-12-30"), "reddit": ("requires_authorized_authentication", "2026-12-30"),
+    "vimeo": ("requires_authorized_authentication", "2026-12-30"), "dailymotion": ("experimental", "2026-12-30"),
+    "twitch": ("supported_tested", "2026-12-30"), "pinterest": ("supported_with_limitations", "2026-12-30"),
+    "soundcloud": ("supported_with_limitations", "2026-12-30"), "bilibili": ("supported_with_limitations", "2026-12-30"),
+    "streamable": ("supported_tested", "2026-12-30"), "tumblr": ("experimental", "2026-12-30"),
+    "linkedin": ("experimental", None), "direct": ("supported_tested", "2026-12-30"),
+}
+
+
+def test_statuses_match_production_test():
+    got = {a.id: (a.status.value, a.last_verified) for a in registry.all() if a.id in PRODUCTION_STATUS}
+    assert got == PRODUCTION_STATUS
+
+
+def test_tool_pages_point_at_website_slugs():
+    pages = {a.id: a.describe()["tool_page"] for a in registry.all() if a.id in PRODUCTION_STATUS}
+    assert pages["direct"] == "/tools/direct-video-downloader"
+    assert pages["x"] == "/tools/x-video-downloader"
+    assert all(p and p.startswith("/tools/") for p in pages.values())
