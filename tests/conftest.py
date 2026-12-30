@@ -22,6 +22,10 @@ os.environ.update({
     "CLEANUP_INTERVAL_SECONDS": "3600",
     "MAX_UPLOAD_MB": "20",
     "LOG_LEVEL": "WARNING",
+    # Deterministic resource guards on any CI machine (the lifecycle tests patch them explicitly).
+    "MEMORY_LIMIT_MB": "8192",
+    "MIN_FREE_DISK_MB": "50",
+    "MAX_DOWNLOAD_MB": "500",
 })
 
 FFMPEG = shutil.which("ffmpeg") is not None

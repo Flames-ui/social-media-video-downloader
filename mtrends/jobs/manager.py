@@ -1,39 +1,46 @@
 """In-process job manager.
 
-* Bounded concurrency (MAX_CONCURRENT_JOBS) via a semaphore; excess jobs wait
-  in state ``queued`` (bounded by MAX_QUEUED_JOBS).
-* Per-client active-job cap.
-* Real progress only: callers report fractions they actually measured, or
-  ``None`` with a stage name when the total is unknown.
-* Hard per-job timeout; cooperative cancellation that kills ffmpeg / stops
-  yt-dlp at the next progress callback.
-* Heartbeat + watchdog: the worker loop refreshes ``heartbeat_at`` every
-  HEARTBEAT_SECONDS while a job's task is alive, so long steps with no
-  measurable progress are not mistaken for hangs; a job whose task died
-  without recording a result is failed by the watchdog.
-* One owner per data directory: an exclusive file lock stops a second
-  process (e.g. ``--workers 2``) from silently failing the first one's jobs
-  during startup recovery. Scale with more machines + a shared queue
-  instead (ARCHITECTURE.md, "Scaling path").
-* Startup recovery: jobs that were queued/running when the process died are
-  marked failed (``worker_restarted``) instead of hanging forever.
-* Cleanup loop deletes expired outputs and work directories.
+* Bounded concurrency (MAX_CONCURRENT_JOBS, default 1) via a semaphore; excess jobs wait in state
+  ``queued`` (bounded by MAX_QUEUED_JOBS). Admission (``admit``) is synchronous, with no await between
+  the capacity check and the record being created, so concurrent requests on the single event loop
+  cannot both take the last place.
+* Per-client active-job cap (v1 jobs and legacy synchronous downloads counted together).
+* Resource admission: no new job while memory is above MEMORY_SOFT_LIMIT_PERCENT of the budget or free
+  disk is below MIN_FREE_DISK_MB plus one maximum-size download. A resource loop stops the newest
+  running job when memory crosses MEMORY_HARD_LIMIT_PERCENT or the disk fills up.
+* Real progress only: callers report fractions they actually measured, or ``None`` with a stage name.
+* Hard per-job timeout; cooperative cancellation. Every media subprocess is registered per job
+  (``media.procs``) and terminated (SIGTERM, then SIGKILL after PROCESS_KILL_GRACE_SECONDS) when the job
+  ends for any reason, before its work directory is removed.
+* Each job has its own work directory ``DATA_DIR/work/<job id>``. Deletion only ever targets a direct
+  child of that root, never one reserved by an upload in progress, owned by a live task, or used by a
+  live process; such directories are retried by the cleanup loop.
+* Outputs being streamed to a client are never deleted mid-response: expiry waits for the stream to end.
+* Heartbeat + watchdog: stalled or overdue jobs are failed.
+* One owner per data directory (exclusive file lock), so ``--workers 2`` cannot corrupt state.
+* Startup recovery: queued/running jobs from a previous process are marked failed (``worker_restarted``);
+  leftover work directories and orphaned output directories are removed.
 """
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
 import logging
 import os
 import secrets
 import shutil
 import time
+from collections import Counter
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import AsyncIterator, Awaitable, Callable, Optional
 
+from .. import resources
 from ..config import Settings, get_settings
-from ..errors import AppError, Busy, Cancelled, Conflict, NotFound, ProcessingFailed, ProcessingTimeout, RateLimited
+from ..errors import (AppError, Busy, Cancelled, Conflict, NotFound, ProcessingFailed, ProcessingTimeout, RateLimited)
+from ..media import procs
 from ..storage import get_storage
 from ..storage.base import Storage
 from .store import ACTIVE, TERMINAL, Job, JobStore
@@ -41,6 +48,8 @@ from .store import ACTIVE, TERMINAL, Job, JobStore
 log = logging.getLogger("mtrends.jobs")
 
 HEARTBEAT_SECONDS = 10
+RESOURCE_LOG_SECONDS = 60
+_JOB_DIR_CHARS = set("0123456789abcdefABCDEF")
 
 
 class DataDirLocked(RuntimeError):
@@ -102,6 +111,11 @@ class JobContext:
 Handler = Callable[[JobContext], Awaitable[Optional[dict]]]
 
 
+def memory_pressure_error() -> Busy:
+    return Busy("The server is low on memory right now. Please try again in a minute.", code="memory_pressure",
+                details={"retry_after": 30})
+
+
 class JobManager:
     def __init__(self, settings: Optional[Settings] = None, storage: Optional[Storage] = None):
         self.settings = settings or get_settings()
@@ -112,13 +126,24 @@ class JobManager:
         self._sem = asyncio.Semaphore(self.settings.max_concurrent_jobs)
         self._tasks: dict[str, asyncio.Task] = {}
         self._cancel: dict[str, asyncio.Event] = {}
+        self._aborts: dict[str, AppError] = {}       # why a job was stopped by the server (memory, disk, timeout)
+        self._reserved: set[str] = set()             # work dirs created for uploads not yet submitted
+        self._pending_delete: set[str] = set()       # work dirs whose deletion had to wait for a process
+        self._streams: Counter[str] = Counter()      # job id -> responses currently streaming its files
+        self._inline: Counter[str] = Counter()       # client -> legacy synchronous downloads in progress
         self._bg: list[asyncio.Task] = []
         self._running = 0
         self.started_at = time.time()
         self.last_cleanup: Optional[float] = None
         self.last_watchdog: Optional[float] = None
+        self.last_resource_check: Optional[float] = None
+        self.last_memory: Optional[resources.MemorySnapshot] = None
+        self.rejected: Counter[str] = Counter()      # reason -> jobs refused at admission
+        self.resource_failures: Counter[str] = Counter()  # reason -> running jobs stopped by the resource loop
+        self._last_resource_log = 0.0
         self._lock_fd: Optional[int] = None
         self._shutting_down = False
+        self.started = False
 
     # ------------------------------------------------------------ lifecycle
     def _acquire_lock(self) -> None:
@@ -149,11 +174,18 @@ class JobManager:
             self.store.update(jid, status="failed", error_code="worker_restarted",
                               error_message="The server restarted before this job finished. Please submit it again.",
                               finished_at=time.time(), stage=None)
+        removed = await asyncio.to_thread(self.startup_cleanup)
+        if removed:
+            log.info("startup cleanup removed %d stale directories", removed)
+        self.sample_resources()
         self._bg = [asyncio.create_task(self._cleanup_loop(), name="cleanup"),
-                    asyncio.create_task(self._watchdog_loop(), name="watchdog")]
+                    asyncio.create_task(self._watchdog_loop(), name="watchdog"),
+                    asyncio.create_task(self._resource_loop(), name="resources")]
+        self.started = True
 
     async def shutdown(self, grace: float = 10.0) -> None:
         self._shutting_down = True
+        self.started = False
         for t in self._bg:
             t.cancel()
         for ev in self._cancel.values():
@@ -164,29 +196,68 @@ class JobManager:
             t.cancel()
         if self._tasks:
             await asyncio.wait(list(self._tasks.values()), timeout=2)
+        # Nothing may outlive the process: stop any media child still registered (jobs or legacy downloads).
+        killed = await asyncio.to_thread(procs.terminate_all_sync, self.settings.process_kill_grace_seconds)
+        if killed:
+            log.warning("shutdown terminated %d media processes", killed)
         # anything still marked active belongs to no live task any more
         for jid in self.store.active_ids():
             self.store.update(jid, status="failed", stage=None, error_code="worker_shutdown",
                               error_message="The server shut down before this job finished. Please submit it again.",
                               finished_at=time.time())
+        for name in list(self._pending_delete):
+            self._remove_work_dir(name)
         self.store.close()
         self._release_lock()
+
+    @property
+    def shutting_down(self) -> bool:
+        return self._shutting_down
+
+    # ------------------------------------------------------------ admission
+    def _active_total(self) -> int:
+        return self.store.count_active() + sum(self._inline.values())
+
+    def admit(self, client: Optional[str]) -> None:
+        """Raise if a new job must not start now. Call before accepting an upload or a download."""
+        s = self.settings
+        if self._shutting_down:
+            self.rejected["shutting_down"] += 1
+            raise Busy("The server is restarting. Please try again in a minute.", details={"retry_after": 30})
+        if self._active_total() >= s.max_queued_jobs + s.max_concurrent_jobs:
+            self.rejected["queue_full"] += 1
+            raise Busy("The server is busy. Please try again in a few minutes.", details={"retry_after": 60})
+        if client and self.store.count_active(client) + self._inline[client] >= s.max_active_jobs_per_client:
+            self.rejected["client_limit"] += 1
+            raise RateLimited("You already have a job running. Wait for it to finish.", code="too_many_active_jobs")
+        snap = self.sample_resources()
+        if snap.used_bytes >= snap.soft_bytes:
+            self.rejected["memory"] += 1
+            log.warning("job refused: memory %.0f MB >= threshold %.0f MB (active=%d, rejected_memory=%d)",
+                        snap.used_bytes / 1048576, snap.soft_bytes / 1048576, self._active_total(), self.rejected["memory"])
+            raise memory_pressure_error()
+        need = s.min_free_disk_mb * 1024 * 1024 + s.max_download_bytes
+        free = resources.disk_free_bytes(self.settings.data_dir)
+        if free < need:
+            self.rejected["disk"] += 1
+            log.warning("job refused: free disk %d MB below the %d MB needed", free // 1048576, need // 1048576)
+            raise Busy("The server is low on temporary disk space. Please try again later.", code="insufficient_disk",
+                       details={"retry_after": 120})
 
     # ------------------------------------------------------------ submission
     def submit(self, kind: str, handler: Handler, *, client: Optional[str], params: dict,
                meta: Optional[dict] = None, prepared_dir: Optional[Path] = None, require_output: bool = True,
-               job_id: Optional[str] = None) -> Job:
+               job_id: Optional[str] = None, admitted: bool = False) -> Job:
         """Queue ``handler``. With require_output (the default for every API job) a handler that returns
         without registering a file is recorded as failed, never as succeeded."""
         s = self.settings
-        if self.store.count_active() >= s.max_queued_jobs + s.max_concurrent_jobs:
-            if prepared_dir:
-                shutil.rmtree(prepared_dir, ignore_errors=True)
-            raise Busy("The server is busy. Please try again in a few minutes.")
-        if client and self.store.count_active(client) >= s.max_active_jobs_per_client:
-            if prepared_dir:
-                shutil.rmtree(prepared_dir, ignore_errors=True)
-            raise RateLimited("You already have several jobs running. Wait for them to finish.", code="too_many_active_jobs")
+        if not admitted:
+            try:
+                self.admit(client)
+            except AppError:
+                if prepared_dir:
+                    self.release_dir(prepared_dir)
+                raise
         job_id = prepared_dir.name if prepared_dir else (job_id or self.new_job_id())
         now = time.time()
         job = Job(id=job_id, kind=kind, status="queued", created_at=now, expires_at=now + s.job_ttl_seconds,
@@ -196,6 +267,7 @@ class JobManager:
         ev = asyncio.Event()
         self._cancel[job_id] = ev
         self._tasks[job_id] = asyncio.create_task(self._run(job_id, handler, work, ev, require_output), name=f"job-{job_id}")
+        self._reserved.discard(job_id)  # the task owns the directory now
         return job
 
     @staticmethod
@@ -203,9 +275,51 @@ class JobManager:
         return secrets.token_hex(16)  # 128-bit: the job id is the access capability
 
     def prepare_dir(self, job_id: Optional[str] = None) -> Path:
-        d = self.work_root / (job_id or self.new_job_id())
-        d.mkdir(parents=True, exist_ok=False)
+        """Create an isolated work directory. It stays reserved (safe from cleanup) until it is submitted
+        as a job or released."""
+        name = job_id or self.new_job_id()
+        d = self.work_root / name
+        self._reserved.add(name)
+        try:
+            d.mkdir(parents=True, exist_ok=False)
+        except BaseException:
+            self._reserved.discard(name)
+            raise
         return d
+
+    def release_dir(self, path: Path) -> bool:
+        """Delete an unsubmitted work directory (upload failed, synchronous request finished)."""
+        self._reserved.discard(path.name)
+        return self._remove_work_dir(path.name)
+
+    def _remove_work_dir(self, name: str) -> bool:
+        """Delete ``work_root/name`` if nothing uses it. Never touches anything outside the work root."""
+        if not name or set(name) - _JOB_DIR_CHARS or len(name) > 64:
+            log.warning("refusing to delete a work directory with an unexpected name")
+            return False
+        root = self.work_root.resolve()
+        target = (self.work_root / name)
+        try:
+            resolved = target.resolve()
+        except OSError:
+            return False
+        if resolved.parent != root or target.is_symlink():
+            log.warning("refusing to delete a work directory outside the work root")
+            return False
+        if name in self._reserved or name in self._tasks or procs.alive(name):
+            self._pending_delete.add(name)
+            return False
+        if not target.exists():
+            self._pending_delete.discard(name)
+            return True
+        errors: list[str] = []
+        shutil.rmtree(resolved, onerror=lambda *_a: errors.append("x"))
+        if errors and resolved.exists():
+            log.warning("could not fully remove work directory of job %s (%d errors); will retry", name, len(errors))
+            self._pending_delete.add(name)
+            return False
+        self._pending_delete.discard(name)
+        return True
 
     async def _heartbeat(self, job_id: str) -> None:
         while True:
@@ -221,8 +335,19 @@ class JobManager:
         # Outputs stay available for JOB_TTL_SECONDS after the job finishes, not after it was created.
         self.store.update(job_id, finished_at=now, expires_at=now + self.settings.job_ttl_seconds, **fields)
 
+    def abort(self, job_id: str, error: AppError) -> bool:
+        """Stop a running job for a server-side reason (memory, disk, overdue). It is recorded as failed
+        with ``error``'s code, not as cancelled by the user."""
+        ev = self._cancel.get(job_id)
+        if ev is None:
+            return False
+        self._aborts.setdefault(job_id, error)
+        ev.set()
+        return True
+
     async def _run(self, job_id: str, handler: Handler, work: Path, ev: asyncio.Event, require_output: bool = True) -> None:
         hb: Optional[asyncio.Task] = None
+        procs.current_job.set(job_id)  # attributes every media subprocess started below to this job
         try:
             async with self._sem:
                 if ev.is_set():
@@ -249,37 +374,113 @@ class JobManager:
                             raise Cancelled("The job was cancelled.")
                     job = self.store.get(job_id)
                     merged = {**(job.meta if job else {}), **(meta or {})}
+                    # Only now, with every output stored, does the job report success.
                     self._finish(job_id, status="succeeded", progress=1.0, stage="done", outputs=ctx.outputs,
                                  meta=merged, heartbeat_at=time.time())
                 finally:
                     self._running -= 1
         except Cancelled:
+            await self._stop_job_processes(job_id)
             await asyncio.to_thread(self.storage.delete_job, job_id)
-            if self._shutting_down:
+            reason = self._aborts.get(job_id)
+            if reason is not None:
+                self._finish(job_id, status="failed", stage=None, error_code=reason.code, error_message=reason.message)
+            elif self._shutting_down:
                 self._finish(job_id, status="failed", stage=None, error_code="worker_shutdown",
                              error_message="The server shut down before this job finished. Please submit it again.")
             else:
                 self._finish(job_id, status="cancelled", stage=None, error_code="cancelled",
                              error_message="The job was cancelled.")
         except AppError as exc:
+            await self._stop_job_processes(job_id)
             await asyncio.to_thread(self.storage.delete_job, job_id)
-            self._finish(job_id, status="failed", stage=None, error_code=exc.code, error_message=exc.message)
+            reason = self._aborts.get(job_id) or exc
+            self._finish(job_id, status="failed", stage=None, error_code=reason.code, error_message=reason.message)
         except asyncio.CancelledError:
+            procs.terminate_sync(job_id, self.settings.process_kill_grace_seconds)
             self.storage.delete_job(job_id)
             self._finish(job_id, status="failed", stage=None, error_code="worker_shutdown",
                          error_message="The server shut down before this job finished. Please submit it again.")
             raise
+        except OSError as exc:
+            await self._stop_job_processes(job_id)
+            await asyncio.to_thread(self.storage.delete_job, job_id)
+            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                log.warning("job %s failed: disk full", job_id)
+                self._finish(job_id, status="failed", stage=None, error_code="insufficient_disk",
+                             error_message="The server ran out of temporary disk space. Please try again later.")
+            elif exc.errno == errno.ENOMEM:
+                self.resource_failures["memory"] += 1
+                self._finish(job_id, status="failed", stage=None, error_code="memory_pressure",
+                             error_message="The server ran out of memory for this job. Try a smaller file.")
+            else:
+                log.exception("job %s crashed (I/O)", job_id)
+                self._finish(job_id, status="failed", stage=None, error_code="internal_error",
+                             error_message="An unexpected error occurred while processing.")
+        except MemoryError:
+            self.resource_failures["memory"] += 1
+            await self._stop_job_processes(job_id)
+            await asyncio.to_thread(self.storage.delete_job, job_id)
+            self._finish(job_id, status="failed", stage=None, error_code="memory_pressure",
+                         error_message="The server ran out of memory for this job. Try a smaller file.")
         except Exception:
             log.exception("job %s crashed", job_id)
+            await self._stop_job_processes(job_id)
             await asyncio.to_thread(self.storage.delete_job, job_id)
             self._finish(job_id, status="failed", stage=None, error_code="internal_error",
                          error_message="An unexpected error occurred while processing.")
         finally:
             if hb is not None:
                 hb.cancel()
-            shutil.rmtree(work, ignore_errors=True)
+            # Success paths too: no media process outlives its job. Synchronous: we may be in a cancelled task.
+            if procs.alive(job_id):
+                procs.terminate_sync(job_id, self.settings.process_kill_grace_seconds)
             self._tasks.pop(job_id, None)
             self._cancel.pop(job_id, None)
+            self._aborts.pop(job_id, None)
+            self._reserved.discard(job_id)
+            self._remove_work_dir(work.name)
+
+    async def _stop_job_processes(self, job_id: str) -> None:
+        if procs.alive(job_id):
+            n = await procs.terminate(job_id, self.settings.process_kill_grace_seconds)
+            if n:
+                log.info("terminated %d media processes of job %s", n, job_id)
+
+    # ------------------------------------------------------------ legacy synchronous downloads
+    @asynccontextmanager
+    async def inline_job(self, client: Optional[str], work: Path) -> AsyncIterator[None]:
+        """Run a synchronous (legacy) download under the same limits as queued jobs: the global
+        concurrency semaphore, the per-client cap and process tracking."""
+        key = client or "-"
+        self._inline[key] += 1
+        token = procs.current_job.set(work.name)
+        try:
+            async with self._sem:
+                self._running += 1
+                try:
+                    yield
+                finally:
+                    self._running -= 1
+                    if procs.alive(work.name):
+                        await procs.terminate(work.name, self.settings.process_kill_grace_seconds)
+        finally:
+            procs.current_job.reset(token)
+            self._inline[key] -= 1
+            if self._inline[key] <= 0:
+                del self._inline[key]
+
+    # ------------------------------------------------------------ streaming
+    def stream_opened(self, job_id: str) -> None:
+        self._streams[job_id] += 1
+
+    def stream_closed(self, job_id: str) -> None:
+        self._streams[job_id] -= 1
+        if self._streams[job_id] <= 0:
+            del self._streams[job_id]
+
+    def is_streaming(self, job_id: str) -> bool:
+        return self._streams.get(job_id, 0) > 0
 
     # ------------------------------------------------------------ queries
     def get(self, job_id: str) -> Job:
@@ -311,32 +512,89 @@ class JobManager:
         return self.get(job_id)
 
     def stats(self) -> dict:
+        mem = self.last_memory.to_dict() if self.last_memory else None
         return {"running": self._running, "in_process_tasks": len(self._tasks),
-                "max_concurrent": self.settings.max_concurrent_jobs, "by_status": self.store.counts(),
-                "last_cleanup": self.last_cleanup, "last_watchdog": self.last_watchdog}
+                "max_concurrent": self.settings.max_concurrent_jobs, "max_queued": self.settings.max_queued_jobs,
+                "legacy_inline": sum(self._inline.values()), "by_status": self.store.counts(),
+                "rejected": dict(self.rejected), "resource_failures": dict(self.resource_failures),
+                "active_streams": sum(self._streams.values()), "media_processes": len(procs.pids()),
+                "memory": mem, "last_cleanup": self.last_cleanup, "last_watchdog": self.last_watchdog,
+                "last_resource_check": self.last_resource_check}
 
     # ------------------------------------------------------------ maintenance
-    def _expire(self, job_id: str) -> None:
+    def _expire(self, job_id: str) -> bool:
+        if self.is_streaming(job_id):
+            return False  # a client is still receiving the file; retried on the next cleanup pass
         ev = self._cancel.get(job_id)
         if ev:
             ev.set()
+        if procs.alive(job_id):
+            procs.terminate_sync(job_id, self.settings.process_kill_grace_seconds)
         self.storage.delete_job(job_id)
         self.store.update(job_id, status="expired", outputs=[])
+        return True
+
+    def startup_cleanup(self) -> int:
+        """Remove what a previous process left behind. Safe because we hold the DATA_DIR lock and no job of
+        this process has started yet."""
+        removed = 0
+        for d in list(self.work_root.iterdir()) if self.work_root.exists() else []:
+            try:
+                if d.is_symlink() or not d.is_dir():
+                    d.unlink(missing_ok=True)
+                    removed += 1
+                    continue
+                if self._remove_work_dir(d.name):
+                    removed += 1
+                elif set(d.name) - _JOB_DIR_CHARS:
+                    log.warning("left an unexpected entry in the work directory")
+            except OSError:
+                log.warning("startup cleanup could not remove a work directory")
+        removed += self._storage_orphans(min_age=0)
+        return removed
+
+    def _storage_orphans(self, *, min_age: float) -> int:
+        """Delete stored outputs (local storage) whose job no longer exists or holds no downloadable file."""
+        root = getattr(self.storage, "root", None)
+        if self.storage.name != "local" or root is None or not Path(root).exists():
+            return 0
+        now, removed = time.time(), 0
+        for d in list(Path(root).iterdir()):
+            name = d.name
+            if not d.is_dir() or d.is_symlink() or set(name) - _JOB_DIR_CHARS or name in self._tasks or self.is_streaming(name):
+                continue
+            job = self.store.get(name)
+            if job is not None and job.status in ACTIVE:
+                continue
+            if job is not None and job.status == "succeeded" and job.expires_at >= now:
+                continue
+            try:
+                if now - d.stat().st_mtime < min_age:
+                    continue
+            except OSError:
+                continue
+            self.storage.delete_job(name)
+            removed += 1
+        return removed
 
     def cleanup_once(self) -> int:
         now = time.time()
-        expired = self.store.expired(now)
-        for jid in expired:
-            self._expire(jid)
+        expired = [jid for jid in self.store.expired(now) if self._expire(jid)]
         self.store.purge_old(now - 7 * 86400)
-        # orphaned work dirs (crash leftovers)
+        # Work dirs whose deletion had to wait for a process to exit.
+        for name in list(self._pending_delete):
+            self._remove_work_dir(name)
+        # Orphaned work dirs (interrupted uploads, crash leftovers) older than the TTL.
         ttl = self.settings.job_ttl_seconds
-        for d in self.work_root.iterdir() if self.work_root.exists() else []:
+        for d in list(self.work_root.iterdir()) if self.work_root.exists() else []:
             try:
-                if d.name not in self._tasks and now - d.stat().st_mtime > ttl:
-                    shutil.rmtree(d, ignore_errors=True)
+                if d.name in self._tasks or d.name in self._reserved:
+                    continue
+                if now - d.stat().st_mtime > ttl:
+                    self._remove_work_dir(d.name)
             except OSError:
                 pass
+        self._storage_orphans(min_age=ttl)
         self.last_cleanup = now
         return len(expired)
 
@@ -360,6 +618,17 @@ class JobManager:
                 ev.set()
             self._finish(jid, status="failed", stage=None, error_code="stalled",
                          error_message="The job stopped responding and was stopped. Please submit it again.")
+            if procs.alive(jid):
+                procs.terminate_sync(jid, self.settings.process_kill_grace_seconds)
+        # Belt and braces for the per-job timeout: a job running well past it is stopped here.
+        overdue = self.store.overdue(time.time() - self.settings.job_timeout_seconds - 60)
+        for jid in overdue:
+            if jid in stalled:
+                continue
+            log.warning("job %s exceeded its maximum run time; stopping it", jid)
+            if not self.abort(jid, ProcessingTimeout("The job took longer than the allowed time.")):
+                self._finish(jid, status="failed", stage=None, error_code="processing_timeout",
+                             error_message="The job took longer than the allowed time.")
         self.last_watchdog = time.time()
         return stalled
 
@@ -370,3 +639,55 @@ class JobManager:
                 self.watchdog_once()
             except Exception:
                 log.exception("watchdog failed")
+
+    # ------------------------------------------------------------ resources
+    def sample_resources(self) -> resources.MemorySnapshot:
+        s = self.settings
+        snap = resources.memory_snapshot(configured_limit_mb=s.memory_limit_mb, soft_percent=s.memory_soft_limit_percent,
+                                         hard_percent=s.memory_hard_limit_percent, child_pids=procs.pids())
+        self.last_memory = snap
+        self.last_resource_check = snap.taken_at
+        return snap
+
+    def resource_check_once(self) -> Optional[str]:
+        """Sample memory and disk; stop the newest running job when a hard limit is crossed.
+        Returns the id of the job that was stopped, if any."""
+        snap = self.sample_resources()
+        free = resources.disk_free_bytes(self.settings.data_dir)
+        active = self._active_total()
+        now = time.time()
+        if active and now - self._last_resource_log >= RESOURCE_LOG_SECONDS:
+            self._last_resource_log = now
+            log.info("resources: memory=%.0fMB (process %.0fMB + media %.0fMB) soft=%.0fMB hard=%.0fMB limit=%.0fMB[%s] "
+                     "disk_free=%dMB active_jobs=%d rejected=%s memory_failures=%d",
+                     snap.used_bytes / 1048576, snap.process_bytes / 1048576, snap.children_bytes / 1048576,
+                     snap.soft_bytes / 1048576, snap.hard_bytes / 1048576, snap.limit_bytes / 1048576, snap.limit_source,
+                     free // 1048576, active, dict(self.rejected), self.resource_failures["memory"])
+        running = self.store.running_newest_first()
+        if not running:
+            return None
+        victim = running[0]
+        if snap.used_bytes >= snap.hard_bytes:
+            if self.abort(victim, ProcessingFailed("The server ran out of memory for this job. Try a smaller file or "
+                                                   "a lower quality.", code="memory_pressure", status_code=503)):
+                self.resource_failures["memory"] += 1
+                log.warning("memory %.0f MB above hard threshold %.0f MB: stopping job %s (memory_failures=%d)",
+                            snap.used_bytes / 1048576, snap.hard_bytes / 1048576, victim, self.resource_failures["memory"])
+                return victim
+        if free < self.settings.min_free_disk_mb * 1024 * 1024 // 2:
+            if self.abort(victim, ProcessingFailed("The server ran out of temporary disk space. Please try again later.",
+                                                   code="insufficient_disk", status_code=507)):
+                self.resource_failures["disk"] += 1
+                log.warning("free disk %d MB critically low: stopping job %s", free // 1048576, victim)
+                return victim
+        return None
+
+    async def _resource_loop(self) -> None:
+        idle_every = max(30, self.settings.resource_check_interval_seconds)
+        while True:
+            busy = bool(self._running or self._tasks or self._inline)
+            await asyncio.sleep(self.settings.resource_check_interval_seconds if busy else idle_every)
+            try:
+                self.resource_check_once()  # cheap /proc reads; on the loop because it sets asyncio events
+            except Exception:
+                log.exception("resource check failed")

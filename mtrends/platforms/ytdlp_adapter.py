@@ -23,6 +23,7 @@ log = logging.getLogger("mtrends.ytdlp")
 
 QUALITIES = ("2160", "1440", "1080", "720", "480", "360", "240")
 AUDIO_FORMATS = ("mp3", "m4a", "opus", "wav", "flac")
+MAX_FORMATS = 100
 FORMAT_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}(\+[A-Za-z0-9_.\-]{1,40})?$")
 
 
@@ -38,8 +39,25 @@ from yt_dlp.downloader.external import FFmpegFD as _FFmpegFD  # noqa: E402
 
 _FFmpegFD.real_download = _refuse_ffmpeg_network_download  # type: ignore[method-assign]
 
-# Analysis runs yt-dlp in threads; bound it so analyze spam can't eat the box.
-_ANALYZE_SLOTS = threading.BoundedSemaphore(4)
+# Analysis runs yt-dlp in threads; bound it so analyze spam can't eat the box. Each extraction can hold
+# several MB of metadata, so small hosts keep this low (ANALYZE_CONCURRENCY, default 2).
+_ANALYZE_SLOTS = threading.BoundedSemaphore(get_settings().analyze_concurrency)
+
+
+def _pp_preexec():
+    from ..media.ffmpeg import subprocess_limits
+    return subprocess_limits(get_settings().job_timeout_seconds)
+
+
+# yt-dlp's FFmpeg post-processors (merging video+audio, audio extraction) start their own ffmpeg children.
+# Track them per job so cancellation/timeout/shutdown terminates them, and apply the same rlimits.
+from ..media import procs as _procs  # noqa: E402
+
+_procs.install_ytdlp_tracking(_pp_preexec, [])
+
+# How long a cancelled download may take to notice the cancel flag (checked on every received chunk;
+# socket_timeout bounds a stalled read) before its work directory is released anyway.
+THREAD_STOP_GRACE = 25.0
 
 
 class _SizeExceeded(Exception):
@@ -123,6 +141,9 @@ def _base_opts() -> dict:
         "concurrent_fragment_downloads": 1,
         "noprogress": True,
         "check_formats": False,
+        # Post-processing FFmpeg: thread cap (CPU/memory), no stats spam, errors only (bounded output).
+        "postprocessor_args": {"ffmpeg": ["-threads", str(s.ffmpeg_threads), "-nostats", "-loglevel", "error"]},
+        "lazy_playlist": True,
     }
     if s.ytdlp_cookies_file and Path(s.ytdlp_cookies_file).is_file():
         opts["cookiefile"] = s.ytdlp_cookies_file  # operator-provided, authorized account only
@@ -216,6 +237,7 @@ class YtDlpAdapter(PlatformAdapter):
         if dur and dur > get_settings().max_media_duration_seconds:
             raise TooLarge("This media is longer than the allowed maximum duration.")
         fmts = [o for o in (_fmt_option(f) for f in (info.get("formats") or [info])) if o]
+        fmts = fmts[-MAX_FORMATS:]  # yt-dlp orders worst -> best; keep the best ones, bounded
         if not fmts and not info.get("url"):
             raise MediaUnavailable("No downloadable formats were found for this media.")
         thumbs = [t.get("url") for t in (info.get("thumbnails") or []) if t.get("url", "").startswith("http")]
@@ -323,6 +345,13 @@ class YtDlpAdapter(PlatformAdapter):
                         raise MediaUnavailable("This link has no downloadable media.")
                     info = entries[0]
                 self._check_extractor(info)
+                # Reject before any byte is downloaded whenever the metadata is reliable.
+                if info.get("is_live"):
+                    raise MediaUnavailable("Live streams cannot be downloaded while they are live.", code="live_stream")
+                dur = info.get("duration")
+                if dur and dur > s.max_media_duration_seconds:
+                    raise TooLarge("This media is longer than the allowed maximum duration.", code="too_long")
+                _check_known_size(info, s.max_download_bytes, req.mode)
                 info = ydl.process_ie_result(info, download=True)
         except DownloadCancelled:
             raise Cancelled("The job was cancelled.") from None
@@ -361,11 +390,40 @@ class YtDlpAdapter(PlatformAdapter):
             flag.set()
 
         watcher = asyncio.ensure_future(relay())
+        worker = asyncio.ensure_future(asyncio.to_thread(self._download_sync, req, work_dir, loop, on_progress, flag))
         try:
-            return await asyncio.to_thread(self._download_sync, req, work_dir, loop, on_progress, flag)
+            return await asyncio.shield(worker)
+        except BaseException:
+            # Cancelled, timed out or failed: stop the thread and its ffmpeg children, and wait for the thread
+            # to let go of the work directory before the caller deletes it.
+            flag.set()
+            job = _procs.current_job.get()
+            if job:
+                await _procs.terminate(job, get_settings().process_kill_grace_seconds)
+            if not worker.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(worker), timeout=THREAD_STOP_GRACE)
+                except BaseException:  # noqa: BLE001 - the primary error is propagating
+                    pass
+            raise
         finally:
             flag.set()  # stop the worker thread on cancel/timeout; harmless if finished
             watcher.cancel()
+
+
+def _check_known_size(info: dict, max_bytes: int, mode: str) -> None:
+    """Refuse media whose every candidate format is reliably known to exceed the size limit.
+
+    Only exact ``filesize`` values count (``filesize_approx`` is often wrong), and only when all formats
+    report one: otherwise yt-dlp's max_filesize check and the byte counter in the progress hook still
+    stop the download as soon as the limit is crossed.
+    """
+    fmts = [f for f in (info.get("formats") or [info]) if not f.get("has_drm")]
+    if mode == "audio":
+        fmts = [f for f in fmts if (f.get("acodec") or "none") != "none"] or fmts
+    sizes = [f.get("filesize") for f in fmts]
+    if sizes and all(isinstance(x, (int, float)) and x > 0 for x in sizes) and min(sizes) > max_bytes:
+        raise TooLarge("The media is larger than the allowed download size.")
 
 
 def _add_filter(part: str, flt: str) -> str:

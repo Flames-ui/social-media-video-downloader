@@ -62,17 +62,28 @@ class Settings:
 
     cors_origins: list[str] = field(default_factory=lambda: ["https://mtrends.online", "https://www.mtrends.online"])
 
-    max_concurrent_jobs: int = 2
-    max_queued_jobs: int = 50
-    max_active_jobs_per_client: int = 3
-    job_ttl_seconds: int = 3600
-    job_timeout_seconds: int = 900
+    # Conservative defaults sized for a 512 MB / 0.1 CPU host (Render Free). Raise them with environment
+    # variables on bigger machines; see DEPLOYMENT.md "Increasing concurrency safely".
+    max_concurrent_jobs: int = 1
+    max_queued_jobs: int = 5
+    max_active_jobs_per_client: int = 1
+    job_ttl_seconds: int = 900
+    job_timeout_seconds: int = 300
     stall_timeout_seconds: int = 300
     cleanup_interval_seconds: int = 120
 
-    max_download_bytes: int = 500 * 1024 * 1024
-    max_upload_bytes: int = 200 * 1024 * 1024
-    max_media_duration_seconds: int = 3 * 3600
+    max_download_bytes: int = 100 * 1024 * 1024
+    max_upload_bytes: int = 25 * 1024 * 1024
+    max_media_duration_seconds: int = 1800
+
+    # Memory / disk guards (mtrends/resources.py)
+    memory_limit_mb: int = 0  # 0 = detect from the container cgroup, else 512
+    memory_soft_limit_percent: int = 75  # refuse new jobs above this
+    memory_hard_limit_percent: int = 90  # stop the newest running job above this
+    resource_check_interval_seconds: int = 5
+    min_free_disk_mb: int = 512
+    process_kill_grace_seconds: float = 3.0
+    analyze_concurrency: int = 2
     max_merge_inputs: int = 10
 
     rate_limit_per_minute: int = 30
@@ -80,13 +91,13 @@ class Settings:
     trust_proxy_headers: bool = False
     trusted_proxy_hops: int = 1
     max_image_pixels: int = 50_000_000
-    max_streams: int = 16
+    max_streams: int = 8
     poll_rate_limit_per_minute: int = 240
 
     allow_generic_extractor: bool = False
     allow_direct_media_urls: bool = True
     ytdlp_cookies_file: str = ""
-    ffmpeg_threads: int = 2
+    ffmpeg_threads: int = 1
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
 
@@ -132,28 +143,35 @@ def load_settings() -> Settings:
         signing_secret_is_ephemeral=ephemeral,
         download_link_ttl=_int("DOWNLOAD_LINK_TTL_SECONDS", 3600),
         cors_origins=_list("CORS_ORIGINS", ["https://mtrends.online", "https://www.mtrends.online"]),
-        max_concurrent_jobs=max(1, _int("MAX_CONCURRENT_JOBS", 2)),
-        max_queued_jobs=max(1, _int("MAX_QUEUED_JOBS", 50)),
-        max_active_jobs_per_client=max(1, _int("MAX_ACTIVE_JOBS_PER_CLIENT", 3)),
-        job_ttl_seconds=max(60, _int("JOB_TTL_SECONDS", 3600)),
-        job_timeout_seconds=max(10, _int("JOB_TIMEOUT_SECONDS", 900)),
+        max_concurrent_jobs=max(1, _int("MAX_CONCURRENT_JOBS", 1)),
+        max_queued_jobs=max(1, _int("MAX_QUEUED_JOBS", 5)),
+        max_active_jobs_per_client=max(1, _int("MAX_ACTIVE_JOBS_PER_CLIENT", 1)),
+        job_ttl_seconds=max(60, _int("JOB_TTL_SECONDS", 900)),
+        job_timeout_seconds=max(10, _int("JOB_TIMEOUT_SECONDS", 300)),
         stall_timeout_seconds=max(30, _int("STALL_TIMEOUT_SECONDS", 300)),
         cleanup_interval_seconds=max(10, _int("CLEANUP_INTERVAL_SECONDS", 120)),
-        max_download_bytes=_int("MAX_DOWNLOAD_MB", 500) * 1024 * 1024,
-        max_upload_bytes=_int("MAX_UPLOAD_MB", 200) * 1024 * 1024,
-        max_media_duration_seconds=_int("MAX_MEDIA_DURATION_SECONDS", 3 * 3600),
+        max_download_bytes=_int("MAX_DOWNLOAD_MB", 100) * 1024 * 1024,
+        max_upload_bytes=_int("MAX_UPLOAD_MB", 25) * 1024 * 1024,
+        max_media_duration_seconds=_int("MAX_MEDIA_DURATION_SECONDS", 1800),
+        memory_limit_mb=max(0, _int("MEMORY_LIMIT_MB", 0)),
+        memory_soft_limit_percent=min(99, max(10, _int("MEMORY_SOFT_LIMIT_PERCENT", 75))),
+        memory_hard_limit_percent=min(99, max(10, _int("MEMORY_HARD_LIMIT_PERCENT", 90))),
+        resource_check_interval_seconds=max(1, _int("RESOURCE_CHECK_INTERVAL_SECONDS", 5)),
+        min_free_disk_mb=max(0, _int("MIN_FREE_DISK_MB", 512)),
+        process_kill_grace_seconds=max(0.5, float(_int("PROCESS_KILL_GRACE_SECONDS", 3))),
+        analyze_concurrency=max(1, _int("ANALYZE_CONCURRENCY", 2)),
         max_merge_inputs=max(2, _int("MAX_MERGE_INPUTS", 10)),
         rate_limit_per_minute=_int("RATE_LIMIT_PER_MINUTE", 30),
         rate_limit_jobs_per_hour=_int("RATE_LIMIT_JOBS_PER_HOUR", 60),
         trust_proxy_headers=_bool("TRUST_PROXY_HEADERS", False),
         trusted_proxy_hops=max(1, _int("TRUSTED_PROXY_HOPS", 1)),
         max_image_pixels=max(1_000_000, _int("MAX_IMAGE_PIXELS", 50_000_000)),
-        max_streams=max(2, _int("MAX_STREAMS", 16)),
+        max_streams=max(2, _int("MAX_STREAMS", 8)),
         poll_rate_limit_per_minute=_int("POLL_RATE_LIMIT_PER_MINUTE", 240),
         allow_generic_extractor=_bool("ALLOW_GENERIC_EXTRACTOR", False),
         allow_direct_media_urls=_bool("ALLOW_DIRECT_MEDIA_URLS", True),
         ytdlp_cookies_file=os.environ.get("YTDLP_COOKIES_FILE", ""),
-        ffmpeg_threads=max(1, _int("FFMPEG_THREADS", 2)),
+        ffmpeg_threads=max(1, _int("FFMPEG_THREADS", 1)),
         ffmpeg_bin=os.environ.get("FFMPEG_BIN", "ffmpeg"),
         ffprobe_bin=os.environ.get("FFPROBE_BIN", "ffprobe"),
         enable_legacy_routes=_bool("ENABLE_LEGACY_ROUTES", True),
@@ -189,6 +207,11 @@ def validate_settings(s: Settings) -> None:
         raise RuntimeError("R2_PREFIX must be lowercase letters/digits/-/_ and end with '/'")
     if s.storage_backend == "s3" and not s.s3_bucket:
         raise RuntimeError("STORAGE_BACKEND=s3 requires S3_BUCKET")
+    if s.memory_soft_limit_percent >= s.memory_hard_limit_percent:
+        raise RuntimeError("MEMORY_SOFT_LIMIT_PERCENT must be lower than MEMORY_HARD_LIMIT_PERCENT")
+    if s.max_concurrent_jobs > 1 and s.memory_limit_mb and s.memory_limit_mb <= 512:
+        log.warning("MAX_CONCURRENT_JOBS=%d on a %d MB instance: only raise it after the memory tests in "
+                    "DEPLOYMENT.md show headroom.", s.max_concurrent_jobs, s.memory_limit_mb)
     for name in ("max_download_bytes", "max_upload_bytes", "max_media_duration_seconds"):
         if getattr(s, name) <= 0:
             raise RuntimeError(f"{name.upper()} must be positive")

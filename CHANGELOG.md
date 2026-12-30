@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.4.0 — Render Free readiness
+
+- Conservative defaults for 512 MB / 0.1 CPU: 1 job at a time, queue 5, 1 active job per IP, 100 MB downloads,
+  25 MB uploads, 30 min media, 5 min jobs, 15 min file lifetime, 1 FFmpeg thread, 8 streams.
+- Memory guard (app + child RSS vs `MEMORY_LIMIT_MB`/cgroup): 503 `memory_pressure` above 75 %, newest job
+  stopped above 90 %. Disk guard (`MIN_FREE_DISK_MB`, `ENOSPC` → `insufficient_disk`).
+- Admission checked before upload bodies are read; legacy `/download` shares the job limits.
+- FFmpeg and yt-dlp's FFmpeg run in their own process groups, tracked per job; SIGTERM → SIGKILL on cancel,
+  timeout, memory abort and shutdown. Decoder threads capped (input-side `-threads`). Bounded stderr; FFmpeg
+  errors classified without paths.
+- Known file size and duration checked before downloading.
+- Per-job work directories always removed; expired files never deleted mid-download; start-up removes leftovers.
+- Jobs report a `phase` (queued, analyzing, downloading, processing, completed, failed, cancelled, expired)
+  next to the unchanged `status`. Expired links return 404 `link_expired`.
+- `/health` stays cheap (Render health check); `/ready` adds memory, job-manager and rejection details.
+- `render.yaml`, RENDER.md; `MALLOC_ARENA_MAX=2` in the image.
+
 ## 2.3.0 — 2026-12-29 — Cloudflare Containers
 
 Runs on Cloudflare Containers behind the `mtrends-media-api` gateway Worker (code in Flames-ui/meta-trends, `workers/media-api/`). No API changes for browsers.

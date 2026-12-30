@@ -114,8 +114,11 @@ def create_app() -> FastAPI:
             log.warning("SIGNING_SECRET is not set: using a random secret. Download links break on restart. Set it in production.")
         app.state.jobs = JobManager(settings)
         await app.state.jobs.start()
-        log.info("MTrends Media Tools %s started (storage=%s, workers=%d)", __version__, settings.storage_backend,
-                 settings.max_concurrent_jobs)
+        snap = app.state.jobs.last_memory
+        log.info("MTrends Media Tools %s started (storage=%s, max_concurrent_jobs=%d, max_queued=%d, memory_limit=%.0fMB[%s], "
+                 "ffmpeg_threads=%d)", __version__, settings.storage_backend, settings.max_concurrent_jobs,
+                 settings.max_queued_jobs, (snap.limit_bytes / 1048576) if snap else 0, snap.limit_source if snap else "?",
+                 settings.ffmpeg_threads)
         try:
             yield
         finally:

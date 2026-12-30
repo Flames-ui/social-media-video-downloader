@@ -11,7 +11,6 @@ import asyncio
 import json
 import logging
 import random
-import shutil
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -20,7 +19,6 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from starlette.background import BackgroundTask
 
 from ..config import get_settings
 from ..errors import AppError
@@ -28,9 +26,10 @@ from ..media.verify import verify_download
 from ..platforms.base import DownloadRequest
 from ..platforms.registry import registry
 from ..security.files import clean_title
-from ..security.ratelimit import job_rate_limit, rate_limit
+from ..security.ratelimit import client_ip, job_rate_limit, rate_limit
 from ..security.urls import validate_public_url
 from ..storage.local import content_disposition
+from .streaming import LifecycleResponse
 
 router = APIRouter(tags=["legacy"], include_in_schema=True)
 
@@ -173,33 +172,37 @@ async def download_video(request: Request, url: str = Query(..., max_length=2048
     if mapped is None:
         raise HTTPException(status_code=400, detail="Unsupported format. Use best, hd, sd, audio, or best[height<=N] for 360/720/1080.")
     mgr = request.app.state.jobs
-    if mgr.store.count_active() >= get_settings().max_concurrent_jobs + get_settings().max_queued_jobs:
-        raise HTTPException(status_code=503, detail="The server is busy. Please try again shortly.")
+    client = client_ip(request)
+    try:
+        mgr.admit(client)  # same capacity, per-client, memory and disk rules as v1 jobs
+    except AppError as exc:
+        raise _http(exc)
     work = mgr.prepare_dir()
     req = DownloadRequest(url=u, mode="audio" if mapped == "audio" else "video", quality="best" if mapped in ("best", "audio") else mapped,
                           audio_format="mp3")
     try:
-        async with mgr._sem:  # share the global concurrency limit with v1 jobs
+        async with mgr.inline_job(client, work):  # shares the global concurrency limit and process tracking
             res = await asyncio.wait_for(
                 adapter.download(req, work, on_progress=_noop_progress, cancel_event=asyncio.Event()),
                 timeout=get_settings().job_timeout_seconds)
     except AppError as exc:
-        shutil.rmtree(work, ignore_errors=True)
+        mgr.release_dir(work)
         raise _http(exc)
     except asyncio.TimeoutError:
-        shutil.rmtree(work, ignore_errors=True)
+        mgr.release_dir(work)
         raise HTTPException(status_code=504, detail="Download took too long.")
     except BaseException:
-        shutil.rmtree(work, ignore_errors=True)
+        mgr.release_dir(work)
         raise
     try:
         await verify_download(res.path, req.mode)
     except AppError as exc:
-        shutil.rmtree(work, ignore_errors=True)
+        mgr.release_dir(work)
         raise _http(exc)
     filename = f"{clean_title(res.title, 50)}.{res.ext}"
-    return FileResponse(res.path, media_type=res.mime, headers={"Content-Disposition": content_disposition(filename)},
-                        background=BackgroundTask(shutil.rmtree, work, True))
+    inner = FileResponse(res.path, media_type=res.mime, headers={"Content-Disposition": content_disposition(filename)})
+    # The work directory stays reserved until the file has been sent (or the client disconnected).
+    return LifecycleResponse(inner, lambda: mgr.release_dir(work))
 
 
 @router.get("/fetch/raw", dependencies=[Depends(rate_limit)])
@@ -293,4 +296,5 @@ async def download_video_file(uid: str, request: Request, token: Optional[str] =
     s = get_settings()
     if not token or not (verify_token(s.signing_secret, uid, "media.mp4", token) or verify_token(s.signing_secret, uid, out["name"], token)):
         raise HTTPException(status_code=404, detail="Video not found")
-    return await asyncio.to_thread(get_storage().response, uid, out["name"], filename=out["filename"], mime=out["mime"])
+    from .v1 import tracked_file_response
+    return await tracked_file_response(mgr, uid, out)

@@ -13,7 +13,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     APP_ENV=production \
     DATA_DIR=/data \
-    PORT=8000
+    PORT=8000 \
+    MALLOC_ARENA_MAX=2
 
 # FFmpeg/FFprobe from Debian (GPL build with libx264; see OPEN-SOURCE-RESEARCH.md for licence notes
 # and SECURITY.md for patching guidance: rebuild the image regularly to pick up Debian security fixes).
@@ -56,4 +57,4 @@ ENTRYPOINT ["/usr/bin/tini", "--"]
 # Forwarded headers are handled by the app (TRUST_PROXY_HEADERS / TRUSTED_PROXY_HOPS), which reads the
 # right-most hop; uvicorn's --forwarded-allow-ips='*' trusted the client-written left-most one.
 # One worker: the job queue and DATA_DIR lock are per process (see ARCHITECTURE.md).
-CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT} --no-proxy-headers --timeout-graceful-shutdown 20 --workers 1"]
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT} --no-proxy-headers --timeout-graceful-shutdown 15 --workers 1"]

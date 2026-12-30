@@ -1,0 +1,82 @@
+# Builds the production image and runs it like Render Free does (512 MB memory cap, $PORT, one worker),
+# then checks /health, /ready and one real conversion. Nothing is pushed or deployed.
+name: Docker build & 512 MB smoke test
+
+on:
+  push:
+    branches: [main]
+    paths: ["Dockerfile", "requirements.txt", "main.py", "mtrends/**", "render.yaml", ".github/workflows/docker-render-smoke.yml"]
+  pull_request:
+    paths: ["Dockerfile", "requirements.txt", "main.py", "mtrends/**", "render.yaml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image (linux/amd64, as Render runs it)
+        run: docker build --platform linux/amd64 -t mtrends-api:ci .
+
+      - name: Start with Render Free limits
+        run: |
+          docker run -d --name api --memory 512m --memory-swap 512m --cpus 0.5 \
+            -e PORT=10000 -e APP_ENV=production \
+            -e SIGNING_SECRET="$(python3 -c 'import secrets;print(secrets.token_urlsafe(48))')" \
+            -e PUBLIC_BASE_URL=https://api.mtrends.online -e CORS_ORIGINS=https://mtrends.online \
+            -e TRUST_PROXY_HEADERS=true -e TRUSTED_PROXY_HOPS=1 -e MEMORY_LIMIT_MB=512 \
+            -p 10000:10000 mtrends-api:ci
+          for i in $(seq 1 60); do curl -fsS localhost:10000/health && break; sleep 1; done
+          echo; curl -fsS localhost:10000/health | grep -q '"status":"ok"'
+
+      - name: Readiness and idle memory
+        run: |
+          curl -fsS localhost:10000/ready | tee ready.json; echo
+          python3 - <<'PY'
+          import json
+          d = json.load(open("ready.json"))
+          assert d["status"] == "ready", d
+          m = d["details"]["memory"]
+          print(f"idle RSS {m['used_mb']} MB of {m['limit_mb']} MB (source {m['limit_source']})")
+          assert m["used_mb"] < 200, m
+          PY
+
+      - name: Real 720p conversion inside the 512 MB cap
+        run: |
+          docker exec api ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 \
+            -t 20 -c:v libx264 -preset ultrafast -c:a aac -shortest /tmp/in.mp4
+          docker cp api:/tmp/in.mp4 in.mp4
+          python3 - <<'PY'
+          import json, subprocess, time, urllib.request
+          B = "http://localhost:10000"
+          out = subprocess.run(["curl", "-sS", "-F", "file=@in.mp4;type=video/mp4", "-F", "format=mp4",
+                                B + "/api/v1/tools/convert"], capture_output=True, text=True, check=True).stdout
+          job = json.loads(out)["data"]["job_id"]
+          for _ in range(600):
+              d = json.load(urllib.request.urlopen(f"{B}/api/v1/jobs/{job}"))["data"]
+              if d["status"] not in ("queued", "running"):
+                  break
+              time.sleep(1)
+          print(json.dumps({k: d[k] for k in ("status", "phase", "error")}))
+          assert d["status"] == "succeeded", d
+          PY
+          echo "container memory peak (cgroup): $(docker exec api cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes"
+          docker exec api sh -c 'ls -A /data/work | wc -l' | grep -qx 0
+          ! docker exec api sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' | grep -qx ffmpeg
+          test "$(docker inspect -f '{{.State.OOMKilled}}' api)" = false
+
+      - name: Graceful stop (SIGTERM, like a Render deploy)
+        run: |
+          docker stop -t 30 api
+          docker logs api 2>&1 | tail -20
+          code="$(docker inspect -f '{{.State.ExitCode}}' api)"; echo "exit code $code"
+          docker logs api 2>&1 | grep -q "Application shutdown complete" 

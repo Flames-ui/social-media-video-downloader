@@ -2,8 +2,12 @@
 
 * Always argv lists, never a shell.
 * Real progress from ``-progress pipe:1`` (out_time vs. known duration).
-* Hard timeout, cooperative cancellation (process is killed), stderr captured
-  for logs but never returned to API clients.
+* Hard timeout, cooperative cancellation: SIGTERM to the process group first,
+  SIGKILL after PROCESS_KILL_GRACE_SECONDS. Every child is registered in
+  ``media.procs`` under its job so the job manager can stop it and never deletes
+  files a live process still uses.
+* stderr is captured in a bounded buffer for logs and classified into a short,
+  safe message; raw output is never returned to API clients.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ from typing import Awaitable, Callable, Optional
 
 from ..config import get_settings
 from ..errors import Cancelled, InvalidFile, ProcessingFailed, ProcessingTimeout
+from . import procs
 
 log = logging.getLogger("mtrends.ffmpeg")
 
@@ -46,6 +51,18 @@ def guard_inputs(args: list[str]) -> list[str]:
     for i, tok in enumerate(args):
         if tok == "-i" and (i == 0 or args[i - 1] != "-protocol_whitelist"):
             out.extend(INPUT_GUARD)
+        out.append(tok)
+    return out
+
+
+def limit_decoder_threads(args: list[str], threads: int) -> list[str]:
+    """Put ``-threads N`` on every input as well. ``-threads`` after ``-i`` only limits the encoder; without an
+    input-side one FFmpeg decodes with one frame thread per *host* core (16+ on shared hosts, whatever the
+    container's CPU quota), each holding its own frames. Measured on a 1080p H.264 decode: 309 MB -> 189 MB RSS."""
+    out: list[str] = []
+    for i, tok in enumerate(args):
+        if tok == "-i" and not (i >= 2 and args[i - 2] == "-threads"):
+            out.extend(["-threads", str(threads)])
         out.append(tok)
     return out
 
@@ -138,14 +155,19 @@ IMAGE_CODECS = {"png", "mjpeg", "gif", "webp", "bmp", "jpeg2000", "tiff"}
 async def probe(path: Path, timeout: float = 30) -> MediaInfo:
     s = get_settings()
     cmd = [s.ffprobe_bin, "-v", "error", *INPUT_GUARD, "-print_format", "json", "-show_format", "-show_streams", "--", str(path)]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                                                preexec_fn=subprocess_limits(timeout))  # nosec B603 - argv list, no shell
+    proc = await _spawn(cmd, timeout)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await stop_process(proc)
         raise ProcessingTimeout("Inspecting the file took too long.")
+    except BaseException:
+        await stop_process(proc)
+        raise
+    finally:
+        procs.unregister(proc)
+    if len(out) > 8 * 1024 * 1024:  # a probe of one file is a few KB; refuse absurd output
+        raise InvalidFile("The file has too much metadata to process safely.")
     if proc.returncode != 0:
         log.info("ffprobe rejected file: %s", err.decode(errors="replace")[:300])
         raise InvalidFile("The file could not be read as media.")
@@ -214,9 +236,10 @@ async def run_ffmpeg(
     """Run ffmpeg with ``args`` (everything after the binary, minus progress flags)."""
     s = get_settings()
     timeout = timeout or s.job_timeout_seconds
-    cmd = [s.ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats", *guard_inputs(args)]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                                                preexec_fn=subprocess_limits(timeout))  # nosec B603 - argv list, no shell
+    cmd = [s.ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
+           "-filter_threads", str(max(1, s.ffmpeg_threads)),
+           *guard_inputs(limit_decoder_threads(args, max(1, s.ffmpeg_threads)))]
+    proc = await _spawn(cmd, timeout)
 
     stderr_buf = bytearray()
 
@@ -226,8 +249,8 @@ async def run_ffmpeg(
             chunk = await proc.stderr.read(4096)
             if not chunk:
                 break
-            if len(stderr_buf) < 16_384:
-                stderr_buf.extend(chunk)
+            if len(stderr_buf) < STDERR_CAP:  # bounded: the rest is read and dropped
+                stderr_buf.extend(chunk[: STDERR_CAP - len(stderr_buf)])
 
     async def read_progress() -> None:
         assert proc.stdout
@@ -255,8 +278,7 @@ async def run_ffmpeg(
     try:
         done, _ = await asyncio.wait({waiter, canceller}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         if waiter not in done:
-            proc.kill()
-            await proc.wait()
+            await stop_process(proc)
             if canceller in done:
                 raise Cancelled("The job was cancelled.")
             raise ProcessingTimeout("Processing took longer than the allowed time.")
@@ -265,9 +287,9 @@ async def run_ffmpeg(
         await readers
     finally:
         canceller.cancel()
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+        if proc.returncode is None:  # cancelled from outside (job timeout / shutdown) or a callback raised
+            await asyncio.shield(stop_process(proc))
+        procs.unregister(proc)
         if not readers.done():
             readers.cancel()
             try:
@@ -275,5 +297,67 @@ async def run_ffmpeg(
             except BaseException:  # noqa: BLE001 - the primary error is already propagating
                 pass
     if proc.returncode != 0:
-        log.warning("ffmpeg failed (%s): %s", proc.returncode, stderr_buf.decode(errors="replace")[-1500:])
-        raise ProcessingFailed("Media processing failed. The file may be damaged or the options unsupported.")
+        text = stderr_buf.decode(errors="replace")
+        log.warning("ffmpeg failed (exit %s): %s", proc.returncode, _redact(text[-1500:]))
+        raise classify_ffmpeg_failure(proc.returncode, text)
+
+
+STDERR_CAP = 16_384
+
+
+async def _spawn(cmd: list[str], timeout: float):
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                stdin=asyncio.subprocess.DEVNULL, start_new_session=True,
+                                                preexec_fn=subprocess_limits(timeout))  # nosec B603 - argv list, no shell
+    procs.register(proc)
+    return proc
+
+
+async def stop_process(proc, grace: Optional[float] = None) -> None:
+    """Graceful then forced termination of a media child and its process group."""
+    if proc.returncode is not None:
+        return
+    grace = get_settings().process_kill_grace_seconds if grace is None else grace
+    procs._signal_group(proc.pid, signal.SIGTERM)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace)
+        return
+    except asyncio.TimeoutError:
+        pass
+    log.warning("ffmpeg did not exit after SIGTERM; sending SIGKILL")
+    procs._signal_group(proc.pid, signal.SIGKILL)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except asyncio.TimeoutError:  # pragma: no cover - the kernel always delivers SIGKILL
+        log.error("ffmpeg process could not be reaped")
+
+
+def _redact(text: str) -> str:
+    """Drop file-system paths from FFmpeg output before it is logged."""
+    import re
+    return re.sub(r"(/[\w.\-]+)+", "<path>", text)
+
+
+def classify_ffmpeg_failure(returncode: Optional[int], stderr: str) -> Exception:
+    """Map an FFmpeg failure to a short, user-safe error (never the raw output)."""
+    low = stderr.lower()
+    if "no space left on device" in low:
+        return ProcessingFailed("The server ran out of temporary disk space. Please try again later.", code="insufficient_disk",
+                                status_code=507)
+    if "cannot allocate memory" in low or "out of memory" in low:
+        return ProcessingFailed("The server ran out of memory processing this file. Try a smaller file.", code="memory_pressure",
+                                status_code=503)
+    if returncode is not None and returncode < 0:
+        sig = -returncode
+        if sig == signal.SIGXCPU:
+            return ProcessingTimeout("Processing used more CPU time than allowed.")
+        if sig == signal.SIGXFSZ:
+            return ProcessingFailed("The output would be larger than the allowed size.", code="too_large", status_code=413)
+        if sig == signal.SIGKILL:
+            return ProcessingFailed("Processing was stopped by the server (resource limit).", code="processing_killed")
+        return ProcessingFailed("Media processing stopped unexpectedly.", code="processing_crashed")
+    if "invalid data found" in low or "moov atom not found" in low or "error while decoding" in low or "corrupt" in low:
+        return InvalidFile("The media appears to be damaged or incomplete.")
+    if "unknown encoder" in low or "encoder not found" in low or "not supported" in low or "unsupported" in low:
+        return ProcessingFailed("This conversion is not supported for this media.", code="unsupported_media", status_code=422)
+    return ProcessingFailed("Media processing failed. The file may be damaged or the options unsupported.")

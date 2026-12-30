@@ -1,9 +1,15 @@
 """SQLite-backed job persistence (stdlib only, no extra service).
 
 Why SQLite and not Redis: this service runs as one process with in-process
-workers. SQLite gives durable job status across restarts with zero extra
-infrastructure. If you scale to several machines, move to Redis + a queue
-library (see ARCHITECTURE.md, "Scaling path").
+workers. SQLite keeps job status across *process* restarts with zero extra
+infrastructure, as long as DATA_DIR is on a disk that survives them.
+
+On hosts with ephemeral storage (Render Free has no persistent disk) the
+database lives in the container filesystem and is erased on every redeploy,
+restart or spin-down: job ids and download links from before the restart then
+return 404. Jobs never survive a restart as *running* either way: on start-up
+they are marked failed (``worker_restarted``). If you scale to several
+machines, move to Redis + a queue library (ARCHITECTURE.md, "Scaling path").
 """
 from __future__ import annotations
 
@@ -45,6 +51,27 @@ CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
 
 ACTIVE = ("queued", "running")
 TERMINAL = ("succeeded", "failed", "cancelled", "expired")
+
+# Fine-grained lifecycle phase reported next to ``status`` (which keeps its 2.x values for API compatibility):
+# queued -> analyzing -> downloading -> processing -> completed | failed | cancelled | expired
+PHASES = ("queued", "analyzing", "downloading", "processing", "cancelling", "completed", "failed", "cancelled", "expired")
+_ANALYZING_STAGES = ("starting", "fetching media information", "analyzing")
+_DOWNLOADING_STAGES = ("downloading", "finalizing")
+
+
+def phase_of(status: str, stage: Optional[str]) -> str:
+    if status == "succeeded":
+        return "completed"
+    if status in ("failed", "cancelled", "expired", "queued"):
+        return status
+    st = (stage or "").lower()
+    if st == "cancelling":
+        return "cancelling"
+    if st in _ANALYZING_STAGES:
+        return "analyzing"
+    if st.startswith(_DOWNLOADING_STAGES):
+        return "downloading"
+    return "processing"
 
 
 @dataclass
@@ -138,6 +165,16 @@ class JobStore:
     def active_ids(self) -> list[str]:
         with self._lock:
             return [r[0] for r in self._conn.execute("SELECT id FROM jobs WHERE status IN ('queued','running')")]
+
+    def overdue(self, started_before: float) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self._conn.execute(
+                "SELECT id FROM jobs WHERE status='running' AND started_at IS NOT NULL AND started_at < ?", (started_before,))]
+
+    def running_newest_first(self) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self._conn.execute(
+                "SELECT id FROM jobs WHERE status='running' ORDER BY started_at DESC")]
 
     def stalled(self, older_than: float) -> list[str]:
         with self._lock:

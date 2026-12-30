@@ -1,0 +1,71 @@
+# Render Blueprint for the MTrends media API on a Free web service (512 MB RAM, 0.1 CPU, no persistent disk).
+# Creating the service is a manual step in the Render Dashboard (New > Blueprint, or New > Web Service with
+# this repo); see RENDER.md. Nothing in this repo creates or changes the service or DNS for you.
+services:
+  - type: web
+    name: mtrends-media-api
+    runtime: docker
+    plan: free
+    # region: oregon            # Render's default; pick the region closest to your users when creating the service
+    repo: https://github.com/Flames-ui/social-media-video-downloader
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeploy: true
+    # Liveness only. It stays 200 while the instance is busy so Render does not restart it mid-job;
+    # /ready is the stricter "can take work" check for your own monitoring.
+    healthCheckPath: /health
+    domains:
+      - api.mtrends.online
+    # No `disk:` block: Free services cannot have persistent disks. /data is the container's own filesystem,
+    # wiped on every restart, redeploy and idle spin-down (jobs, files and links are then gone).
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATA_DIR
+        value: /data
+      - key: SIGNING_SECRET
+        generateValue: true          # Render generates a random secret once; never commit one
+      - key: PUBLIC_BASE_URL
+        value: https://api.mtrends.online
+      - key: CORS_ORIGINS
+        value: https://mtrends.online,https://www.mtrends.online
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      # 1 = Cloudflare DNS only (grey cloud) -> Render. Set 2 if you turn the Cloudflare proxy (orange cloud) on.
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: MEMORY_LIMIT_MB
+        value: "512"
+      - key: MEMORY_SOFT_LIMIT_PERCENT
+        value: "75"
+      - key: MEMORY_HARD_LIMIT_PERCENT
+        value: "90"
+      - key: MIN_FREE_DISK_MB
+        value: "512"
+      - key: MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: MAX_QUEUED_JOBS
+        value: "5"
+      - key: MAX_ACTIVE_JOBS_PER_CLIENT
+        value: "1"
+      - key: JOB_TTL_SECONDS
+        value: "900"
+      - key: JOB_TIMEOUT_SECONDS
+        value: "300"
+      - key: MAX_DOWNLOAD_MB
+        value: "100"
+      - key: MAX_UPLOAD_MB
+        value: "25"
+      - key: MAX_MEDIA_DURATION_SECONDS
+        value: "1800"
+      - key: MAX_STREAMS
+        value: "8"
+      - key: FFMPEG_THREADS
+        value: "1"
+      - key: STORAGE_BACKEND
+        value: local
+      - key: ENABLE_LEGACY_ROUTES
+        value: "true"
+      - key: LOG_LEVEL
+        value: INFO

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import re
-import shutil
+import time
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
@@ -24,11 +24,12 @@ from ..platforms.base import DownloadRequest
 from ..platforms.registry import registry
 from ..security.files import clean_title
 from ..security.ratelimit import client_ip, job_rate_limit, poll_rate_limit, rate_limit
-from ..security.signing import verify_token
+from ..security.signing import token_state, verify_token
 from ..security.urls import validate_public_url
 from ..storage import get_storage
 from .deps import get_manager
 from .schemas import AnalyzeRequest, DownloadRequestModel, ErrorResponse
+from .streaming import LifecycleResponse
 from .uploads import resolve_source
 from .views import job_view
 
@@ -255,6 +256,8 @@ async def download(body: DownloadRequestModel, request: Request, mgr: JobManager
         existing = mgr.store.get(wanted)
         if existing is not None:  # idempotent: the same id returns the job that already exists
             return ok(job_view(existing, request), 202)
+    client = client_ip(request)
+    mgr.admit(client)  # capacity, per-client, memory and disk checks before any network work
     url = await validate_public_url(body.url)
     adapter = registry.resolve(url)
     if body.mode == "audio" and not adapter.supports_audio:
@@ -274,7 +277,7 @@ async def download(body: DownloadRequestModel, request: Request, mgr: JobManager
                        extra={"media": info.to_dict()} if info else None)
         return {"title": res.title, "platform": adapter.id}
 
-    job = mgr.submit("download", handler, client=client_ip(request), params={"url": url, "mode": body.mode, "quality": body.quality},
+    job = mgr.submit("download", handler, client=client, params={"url": url, "mode": body.mode, "quality": body.quality},
                      meta={"platform": adapter.id}, job_id=wanted)
     return ok(job_view(job, request), 202)
 
@@ -296,13 +299,37 @@ async def job_cancel(job_id: str, request: Request, mgr: JobManager = Depends(ge
 async def job_download(job_id: str, token: str = Query(..., max_length=200), output: Optional[str] = Query(None, max_length=128),
                        mgr: JobManager = Depends(get_manager)):
     job = mgr.get(job_id)
+    if job.status == "expired" or (job.status == "succeeded" and job.expires_at < time.time()):
+        raise link_expired()
     if job.status != "succeeded" or not job.outputs:
         raise NotFound("This file is not available.")
     out = next((o for o in job.outputs if o["name"] == (output or job.outputs[0]["name"])), None)
-    if out is None or not verify_token(get_settings().signing_secret, job_id, out["name"], token):
+    if out is None:
         raise NotFound("This download link is invalid or has expired.")
-    # S3 does a HEAD request and presigns; keep that network I/O off the event loop.
-    return await asyncio.to_thread(get_storage().response, job_id, out["name"], filename=out["filename"], mime=out["mime"])
+    state = token_state(get_settings().signing_secret, job_id, out["name"], token)
+    if state == "expired":
+        raise link_expired()
+    if state != "valid":
+        raise NotFound("This download link is invalid or has expired.")
+    return await tracked_file_response(mgr, job_id, out)
+
+
+def link_expired() -> AppError:
+    # 404 like every other unavailable link (API contract of 2.x); the code tells clients it was an expiry.
+    return AppError("This download link has expired. Run the job again to get a new file.", code="link_expired",
+                    status_code=404)
+
+
+async def tracked_file_response(mgr: JobManager, job_id: str, out: dict):
+    """Stream an output while holding it open: expiry/cleanup will not delete it until the response ends."""
+    mgr.stream_opened(job_id)
+    try:
+        # S3 does a HEAD request and presigns; keep that network I/O off the event loop.
+        inner = await asyncio.to_thread(get_storage().response, job_id, out["name"], filename=out["filename"], mime=out["mime"])
+    except BaseException:
+        mgr.stream_closed(job_id)
+        raise
+    return LifecycleResponse(inner, lambda: mgr.stream_closed(job_id))
 
 
 # ------------------------------------------------------------------ tools helpers
@@ -313,18 +340,20 @@ Op = Callable[[JobContext, Path, MediaInfo, Optional[str]], Awaitable[Optional[d
 async def _tool_job(kind: str, request: Request, mgr: JobManager, *, file: Optional[UploadFile], source_job_id, source_output,
                     source_token, op: Op, params: dict, expect=("video", "audio")):
     job_rate_limit(request)
+    client = client_ip(request)
+    mgr.admit(client)  # refuse before accepting the upload
     work = mgr.prepare_dir()
     try:
         src, info, title = await resolve_source(file=file, source_job_id=source_job_id, source_output=source_output,
                                                 source_token=source_token, dest_dir=work, expect=expect)
     except BaseException:
-        shutil.rmtree(work, ignore_errors=True)
+        mgr.release_dir(work)
         raise
 
     async def handler(ctx: JobContext):
         return await op(ctx, src, info, title)
 
-    job = mgr.submit(kind, handler, client=client_ip(request), params=params, meta={"input": info.to_dict()}, prepared_dir=work)
+    job = mgr.submit(kind, handler, client=client, params=params, meta={"input": info.to_dict()}, prepared_dir=work)
     return ok(job_view(job, request), 202)
 
 
@@ -454,11 +483,12 @@ async def tool_merge(request: Request, files: list[UploadFile] = File(...), kind
         raise InvalidParameter(f"Upload between 2 and {s.max_merge_inputs} files.")
     if kind == "audio":
         format = _check_audio_format(format, bitrate)
+    mgr.admit(client_ip(request))
     work = mgr.prepare_dir()
     try:
         saved = [await save_upload(f, work, i, expect=("video",) if kind == "video" else ("video", "audio")) for i, f in enumerate(files)]
     except BaseException:
-        shutil.rmtree(work, ignore_errors=True)
+        mgr.release_dir(work)
         raise
     paths = [p for p, _ in saved]
     infos = [i for _, i in saved]
@@ -655,4 +685,4 @@ async def tool_inspect(request: Request, file: Optional[UploadFile] = File(None)
         data["size_bytes"] = data["size_bytes"] or src.stat().st_size
         return ok(data)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        mgr.release_dir(work)

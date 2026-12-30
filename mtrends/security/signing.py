@@ -30,3 +30,15 @@ def verify_token(secret: str, job_id: str, output: str, token: str) -> bool:
     if exp < time.time():
         return False
     return hmac.compare_digest(sig, sign(secret, job_id, output, exp))
+
+
+def token_state(secret: str, job_id: str, output: str, token: str) -> str:
+    """'valid', 'expired' (authentic but past its expiry) or 'invalid'."""
+    try:
+        exp_s, sig = token.split(".", 1)
+        exp = int(exp_s)
+    except (ValueError, AttributeError):
+        return "invalid"
+    if not hmac.compare_digest(sig, sign(secret, job_id, output, exp)):
+        return "invalid"
+    return "expired" if exp < time.time() else "valid"

@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 from fastapi import Request
 
 from ..config import get_settings
-from ..jobs.store import Job
+from ..jobs.store import Job, phase_of
 from ..security.ratelimit import request_scheme_host
 from ..security.signing import make_token
 
@@ -42,6 +42,8 @@ def job_view(job: Job, request: Optional[Request] = None) -> dict:
         "job_id": job.id,
         "kind": job.kind,
         "status": job.status,
+        # Finer lifecycle phase: queued|analyzing|downloading|processing|cancelling|completed|failed|cancelled|expired
+        "phase": phase_of(job.status, job.stage),
         "stage": job.stage if job.status in ("queued", "running") else None,
         "progress": job.progress,
         "bytes_done": job.bytes_done,
