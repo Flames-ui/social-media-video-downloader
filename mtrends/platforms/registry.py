@@ -61,8 +61,8 @@ def build_registry() -> PlatformRegistry:
     r.register(y(id="tiktok", name="TikTok", domains=("tiktok.com",), extractors=("tiktok",), status=S.LIMITED, last_verified=T,
                  impersonate=True,
                  tool_slug="tiktok-downloader",
-                 notes="Production test 2026-12-30: audio (MP3) of a public video passed; the video file failed the output check twice "
-                       "(invalid_output), so only audio is offered. Photo slideshows are not supported."))
+                 notes="Production tests 2026-12-30: MP3 audio passed; MP4 video passed 3 of 3 on 2.4.1-2.4.2 (H.264+AAC) after "
+                       "invalid CDN copies started being replaced by another format. Photo slideshows are not supported."))
     r.register(y(id="instagram", name="Instagram", domains=("instagram.com", "instagr.am"), extractors=("instagram",),
                  status=S.LIMITED, last_verified=T, tool_slug="instagram-downloader",
                  notes="Production test 2026-12-30: a public Reel and an older public video post downloaded as MP4 without login (3 of 3). "
@@ -87,7 +87,8 @@ def build_registry() -> PlatformRegistry:
     r.register(y(id="dailymotion", name="Dailymotion", domains=("dailymotion.com", "dai.ly"), extractors=("dailymotion",),
                  impersonate=True,
                  status=S.EXPERIMENTAL, last_verified=T, tool_slug="dailymotion-downloader",
-                 notes="Production test 2026-12-30: 2 of 2 public videos failed analysis (extraction_failed). Not offered on mtrends.online."))
+                 notes="Production tests 2026-12-30: 2 of 2 failed (extraction_failed); with impersonation (2.4.2) 1 of 6 jobs "
+                       "succeeded, 5 failed no_formats: Dailymotion refuses most requests from the server IP. Not offered on mtrends.online."))
     r.register(y(id="twitch", name="Twitch", domains=("twitch.tv",), extractors=("twitch",), status=S.TESTED, last_verified=T,
                  tool_slug="twitch-downloader",
                  notes="Production test 2026-12-30: a public clip passed as MP4 and M4A (clips.twitch.tv and twitch.tv/clip links). "
