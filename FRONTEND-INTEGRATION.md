@@ -1,6 +1,6 @@
 # Frontend integration — mtrends.online
 
-Base URL: your API origin, e.g. `https://api.mtrends.online` (or the Render URL). Everything below is under `/api/v1`. Full reference: API.md; live schema: `/docs`.
+Base URL: `https://api.mtrends.online` in production — the `mtrends-media-api` Worker in Flames-ui/meta-trends, which fronts this backend running in a Cloudflare Container (job ids are chosen by the Worker; see DEPLOYMENT.md). For local development, `http://localhost:8000`. Everything below is under `/api/v1`. Full reference: API.md; live schema: `/docs`.
 
 ## 1. Configure the backend for your frontend
 - `CORS_ORIGINS=https://mtrends.online,https://www.mtrends.online` (add preview domains you use; `*` is refused in production).
