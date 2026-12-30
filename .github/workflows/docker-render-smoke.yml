@@ -52,9 +52,11 @@ jobs:
 
       - name: Real 720p conversion inside the 512 MB cap
         run: |
-          docker exec api ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 \
-            -t 20 -c:v libx264 -preset ultrafast -c:a aac -shortest /tmp/in.mp4
-          docker cp api:/tmp/in.mp4 in.mp4
+          # Sample made in a separate, uncapped container so it does not count against the API's 512 MB.
+          docker run --rm --user root -v "$PWD:/out" --entrypoint ffmpeg mtrends-api:ci -loglevel error \
+            -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 \
+            -t 20 -c:v libx264 -preset ultrafast -c:a aac -shortest /out/in.mp4
+          ls -la in.mp4
           python3 - <<'PY'
           import json, subprocess, time, urllib.request
           B = "http://localhost:10000"
@@ -73,6 +75,12 @@ jobs:
           docker exec api sh -c 'ls -A /data/work | wc -l' | grep -qx 0
           ! docker exec api sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' | grep -qx ffmpeg
           test "$(docker inspect -f '{{.State.OOMKilled}}' api)" = false
+
+      - name: Container state on failure
+        if: failure()
+        run: |
+          docker inspect -f 'OOMKilled={{.State.OOMKilled}} Status={{.State.Status}}' api || true
+          docker logs api 2>&1 | tail -40 || true
 
       - name: Graceful stop (SIGTERM, like a Render deploy)
         run: |
