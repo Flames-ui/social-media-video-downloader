@@ -78,10 +78,12 @@ running and queued jobs, rejections (`queue_full`, `memory`, `disk`), resource f
 - **Shutdown** (Render sends SIGTERM on deploys and spin-down): new jobs are refused, running ones are
   given a few seconds, then stopped and marked `worker_shutdown`.
 
-Measured locally (sandbox FFmpeg 9, a large build with ~165 MB baseline, so Debian's will differ): idle app
-≈101 MB RSS. A 20 s 720p upload converted to MP4 peaks at ≈375 MB and to WebM at ≈418 MB (app + FFmpeg).
-1080p re-encodes can reach the 90 % guard: they are then stopped cleanly instead of crashing the instance.
-Stream copies (most platform downloads) stay far below.
+Measured in CI (`.github/workflows/docker-render-smoke.yml`: this image, `--memory 512m`, Debian FFmpeg):
+idle app ≈72 MB RSS. Converting a 20 s 720p upload to MP4 succeeded with a container peak of ≈204 MB
+(cgroup `memory.peak`), no OOM kill, empty work directory and no FFmpeg left over. Before the decoder thread cap,
+FFmpeg decoded with one thread per host core. On a 16-core host that measured about 120 MB more for 1080p.
+Bigger or longer re-encodes use more. If they reach the 90 % guard, they are stopped cleanly instead of
+crashing the instance.
 
 ## Known limits on Free
 
