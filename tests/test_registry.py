@@ -72,7 +72,7 @@ PRODUCTION_STATUS = {
     "youtube": ("experimental", "2026-12-30"), "tiktok": ("supported_with_limitations", "2026-12-30"),
     "instagram": ("supported_with_limitations", "2026-12-30"), "facebook": ("supported_tested", "2026-12-30"),
     "x": ("supported_with_limitations", "2026-12-30"), "reddit": ("requires_authorized_authentication", "2026-12-30"),
-    "vimeo": ("requires_authorized_authentication", "2026-12-30"), "dailymotion": ("experimental", "2026-12-30"),
+    "vimeo": ("supported_with_limitations", "2026-12-30"), "dailymotion": ("experimental", "2026-12-30"),
     "twitch": ("supported_tested", "2026-12-30"), "pinterest": ("supported_with_limitations", "2026-12-30"),
     "soundcloud": ("supported_with_limitations", "2026-12-30"), "bilibili": ("supported_with_limitations", "2026-12-30"),
     "streamable": ("supported_tested", "2026-12-30"), "tumblr": ("experimental", "2026-12-30"),

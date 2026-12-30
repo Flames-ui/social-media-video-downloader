@@ -12,7 +12,7 @@ from typing import Optional
 from ..errors import UnsupportedPlatform
 from .base import PlatformAdapter, SupportStatus as S
 from .direct import DirectMediaAdapter, OpenGraphVideoAdapter
-from .ytdlp_adapter import YtDlpAdapter
+from .ytdlp_adapter import YtDlpAdapter, vimeo_player_url
 
 # Latest live production test against https://api.mtrends.online (Render). Evidence:
 # Flames-ui/meta-trends docs/media-tools/PRODUCTION-PLATFORM-TEST-2026-12-30.md and SUPPORTED-PLATFORMS.md.
@@ -77,10 +77,12 @@ def build_registry() -> PlatformRegistry:
     r.register(y(id="reddit", name="Reddit", domains=("reddit.com", "redd.it"), extractors=("reddit",), status=S.AUTH_REQUIRED, last_verified=T,
                  tool_slug="reddit-downloader", notes="Production test 2026-12-30: Reddit demanded account authentication from the server IP. Works only with operator-supplied cookies of an authorized account.",
                  auth_note="Set YTDLP_COOKIES_FILE to cookies of an account you are authorized to use."))
-    r.register(y(id="vimeo", name="Vimeo", domains=("vimeo.com",), extractors=("vimeo",), status=S.AUTH_REQUIRED, last_verified=T,
-                 tool_slug="vimeo-downloader",
-                 notes="Production test 2026-12-30: Vimeo required a logged-in session even for a public video. Private or password-protected videos are always refused.",
-                 auth_note="Set YTDLP_COOKIES_FILE to cookies of an account you are authorized to use."))
+    r.register(y(id="vimeo", name="Vimeo", domains=("vimeo.com",), extractors=("vimeo",), status=S.LIMITED, last_verified=T,
+                 tool_slug="vimeo-downloader", rewrite_url=vimeo_player_url,
+                 notes="Production test 2026-12-30: vimeo.com page links need a login from the server, so links are fetched through "
+                       "Vimeo's public embed player. A public, unencrypted video passed (player.vimeo.com, 66 MB). Many Vimeo videos "
+                       "now stream with FairPlay DRM and are refused (drm_protected); private, password-protected and "
+                       "embed-restricted videos are refused too."))
     r.register(y(id="dailymotion", name="Dailymotion", domains=("dailymotion.com", "dai.ly"), extractors=("dailymotion",),
                  status=S.EXPERIMENTAL, last_verified=T, tool_slug="dailymotion-downloader",
                  notes="Production test 2026-12-30: 2 of 2 public videos failed analysis (extraction_failed). Not offered on mtrends.online."))

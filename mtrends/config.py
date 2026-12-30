@@ -97,6 +97,9 @@ class Settings:
     allow_generic_extractor: bool = False
     allow_direct_media_urls: bool = True
     ytdlp_cookies_file: str = ""
+    # YouTube InnerTube clients yt-dlp tries, in order ("default" = yt-dlp's own choice). More clients = more chances
+    # one is not blocked from a data-centre IP, at the cost of extra requests per analysis.
+    youtube_player_clients: tuple = ("default", "web_embedded", "android_vr", "mweb")
     ffmpeg_threads: int = 1
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
@@ -171,6 +174,7 @@ def load_settings() -> Settings:
         allow_generic_extractor=_bool("ALLOW_GENERIC_EXTRACTOR", False),
         allow_direct_media_urls=_bool("ALLOW_DIRECT_MEDIA_URLS", True),
         ytdlp_cookies_file=os.environ.get("YTDLP_COOKIES_FILE", ""),
+        youtube_player_clients=tuple(c.strip() for c in os.environ.get("YTDLP_YOUTUBE_CLIENTS", "default,web_embedded,android_vr,mweb").split(",") if re.fullmatch(r"-?[a-z_]{2,30}", c.strip())),
         ffmpeg_threads=max(1, _int("FFMPEG_THREADS", 1)),
         ffmpeg_bin=os.environ.get("FFMPEG_BIN", "ffmpeg"),
         ffprobe_bin=os.environ.get("FFPROBE_BIN", "ffprobe"),

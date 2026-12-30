@@ -7,7 +7,7 @@ import re
 import shutil
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import yt_dlp
 from yt_dlp.utils import DownloadCancelled, DownloadError, ExtractorError
@@ -102,6 +102,53 @@ def classify_error(exc: Exception) -> Exception:
     return MediaUnavailable("We could not read this media from the platform.", code="extraction_failed")
 
 
+_HTTP_STATUS_RE = re.compile(r"HTTP Error (\d{3})")
+_REASONS = (  # (substring in yt-dlp's message, safe public reason token)
+    ("not a bot", "bot_check"), ("unable to download webpage", "webpage_fetch_failed"),
+    ("unable to download json", "api_fetch_failed"), ("unable to download", "fetch_failed"),
+    ("unable to extract", "page_layout_changed"), ("no video could be found", "no_video_in_post"),
+    ("drm", "drm"), ("timed out", "timeout"), ("ssl", "tls_error"), ("connection", "connection_error"),
+)
+
+
+def upstream_hint(msg: str) -> dict:
+    """A short, safe summary of why the platform refused (HTTP status + reason token), never the raw message,
+    so operators can tell an IP block from a broken extractor without server logs."""
+    low = msg.lower()
+    out: dict = {}
+    m = _HTTP_STATUS_RE.search(msg)
+    if m:
+        out["upstream_status"] = int(m.group(1))
+    reason = next((tok for key, tok in _REASONS if key in low), None)
+    if reason:
+        out["upstream_reason"] = reason
+    return out
+
+
+def classify_with_hint(exc: Exception) -> Exception:
+    err = classify_error(exc)
+    if hasattr(err, "details"):
+        err.details = {**(getattr(err, "details", None) or {}), **upstream_hint(str(exc))}
+    return err
+
+
+_VIMEO_PAGE_RE = re.compile(
+    r"^https?://(?:www\.)?vimeo\.com/(?:channels/[\w-]+/|groups/[\w-]+/videos/|showcase/\d+/video/)?(\d{3,12})(?:/([0-9a-f]{6,20}))?/?(?:[?#].*)?$")
+
+
+def vimeo_player_url(url: str) -> str:
+    """vimeo.com/<id>[/<hash>] -> player.vimeo.com/video/<id>[?h=<hash>].
+
+    Since late 2026 yt-dlp's vimeo.com page route needs a logged-in session, while the public embed player
+    still serves embeddable public videos anonymously (the route cobalt and similar tools use). Privacy,
+    domain restrictions and DRM are enforced by Vimeo on the player too: DRM streams are still refused."""
+    m = _VIMEO_PAGE_RE.match(url)
+    if not m:
+        return url
+    vid, h = m.groups()
+    return f"https://player.vimeo.com/video/{vid}" + (f"?h={h}" if h else "")
+
+
 class _QuietLogger:
     """Route yt-dlp's own messages to our logger at debug level (it otherwise prints ERROR lines to stderr)."""
     def debug(self, msg):  # noqa: D401
@@ -145,6 +192,8 @@ def _base_opts() -> dict:
         "postprocessor_args": {"ffmpeg": ["-threads", str(s.ffmpeg_threads), "-nostats", "-loglevel", "error"]},
         "lazy_playlist": True,
     }
+    if s.youtube_player_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": list(s.youtube_player_clients)}}
     if s.ytdlp_cookies_file and Path(s.ytdlp_cookies_file).is_file():
         opts["cookiefile"] = s.ytdlp_cookies_file  # operator-provided, authorized account only
     if not s.allow_generic_extractor:
@@ -193,11 +242,12 @@ class YtDlpAdapter(PlatformAdapter):
 
     def __init__(self, *, id: str, name: str, domains: tuple[str, ...], status: SupportStatus, extractors: tuple[str, ...],
                  notes: str = "", auth_note: str = "", tool_slug: Optional[str] = None, last_verified: Optional[str] = None,
-                 supports_audio: bool = True):
+                 supports_audio: bool = True, rewrite_url: Optional[Callable[[str], str]] = None):
         self.id, self.name, self.domains, self.status = id, name, domains, status
         self.extractor_prefixes = tuple(e.lower() for e in extractors)
         self.notes, self.auth_note, self.tool_slug, self.last_verified = notes, auth_note, tool_slug, last_verified
         self.supports_audio = supports_audio
+        self.rewrite_url = rewrite_url or (lambda u: u)
 
     # -------------------------------------------------------------- analyze
     def _check_extractor(self, info: dict) -> None:
@@ -214,9 +264,9 @@ class YtDlpAdapter(PlatformAdapter):
             raise Busy("The server is busy. Please try again shortly.")
         try:
             with guarded(), yt_dlp.YoutubeDL(_base_opts()) as ydl:
-                info = ydl.extract_info(url, download=False)
+                info = ydl.extract_info(self.rewrite_url(url), download=False)
         except (DownloadError, ExtractorError) as exc:
-            raise classify_error(exc) from None
+            raise classify_with_hint(exc) from None
         finally:
             _ANALYZE_SLOTS.release()
         if not info:
@@ -336,7 +386,7 @@ class YtDlpAdapter(PlatformAdapter):
         }
         try:
             with guarded(), yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(req.url, download=False)
+                info = ydl.extract_info(self.rewrite_url(req.url), download=False)
                 if not info:
                     raise MediaUnavailable("We could not read this media from the platform.")
                 if info.get("_type") == "playlist":
@@ -362,7 +412,7 @@ class YtDlpAdapter(PlatformAdapter):
                 raise TooLarge("The media is larger than the allowed download size.") from None
             if cancel_flag.is_set():
                 raise Cancelled("The job was cancelled.") from None
-            raise classify_error(exc) from None
+            raise classify_with_hint(exc) from None
         files = [p for p in work_dir.iterdir() if p.is_file() and p.name.startswith("media.") and not p.name.endswith((".part", ".ytdl", ".temp"))]
         if not files:
             raise MediaUnavailable("The platform did not return a downloadable file (it may exceed the size limit).")
