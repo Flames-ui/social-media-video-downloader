@@ -35,3 +35,15 @@ def test_file_hint(tmp_path):
     p = tmp_path / "media.mp4"
     p.write_bytes(b"<!DOCTYPE html><html>blocked</html>")
     assert _file_hint(p) == {"output_reason": "probe_failed", "output_kb": 0, "output_looks_like": "html"}
+
+
+def test_bot_check_is_not_reported_as_private():
+    from mtrends.errors import MediaUnavailable
+    from mtrends.platforms.ytdlp_adapter import classify_error
+
+    err = classify_error(Exception(
+        "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you're not a bot. "
+        "Use --cookies-from-browser or --cookies for the authentication."
+    ))
+    assert isinstance(err, MediaUnavailable)
+    assert "private" not in err.message.lower()
