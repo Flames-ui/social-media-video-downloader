@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.2 — 2026-12-30
+
+- Browser impersonation (curl_cffi 0.17.1) for TikTok and Dailymotion. Dailymotion refuses the server IP's plain
+  HLS manifest request; yt-dlp then retries with a browser TLS fingerprint, which needs curl_cffi.
+- New `mtrends/security/curlguard.py`: curl_cffi dials in native code, outside the `socket.connect` guard, so every
+  impersonated request goes through a loopback CONNECT proxy whose outbound connections run inside `guarded()`
+  (each hop and redirect is checked against the address actually dialled; ports 80/443 only).
+- Impersonation is opt-in per platform (`impersonate=True`). Vimeo's player returns 403 to impersonated requests,
+  so other platforms keep the handler removed and behave exactly as before.
+
 ## 2.4.1 — 2026-12-30 — Format fallback and job diagnostics
 
 - Video downloads whose file fails the FFprobe check (a CDN answering with a web page or a broken file) are

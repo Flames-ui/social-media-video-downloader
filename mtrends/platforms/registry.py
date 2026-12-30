@@ -59,6 +59,7 @@ def build_registry() -> PlatformRegistry:
                        "media_unavailable). YouTube blocks many data-centre IP addresses. Not offered on mtrends.online.",
                  auth_note="Age-restricted or members-only content is refused unless the operator supplies cookies for an account authorized to view it (YTDLP_COOKIES_FILE)."))
     r.register(y(id="tiktok", name="TikTok", domains=("tiktok.com",), extractors=("tiktok",), status=S.LIMITED, last_verified=T,
+                 impersonate=True,
                  tool_slug="tiktok-downloader",
                  notes="Production test 2026-12-30: audio (MP3) of a public video passed; the video file failed the output check twice "
                        "(invalid_output), so only audio is offered. Photo slideshows are not supported."))
@@ -84,6 +85,7 @@ def build_registry() -> PlatformRegistry:
                        "now stream with FairPlay DRM and are refused (drm_protected); private, password-protected and "
                        "embed-restricted videos are refused too."))
     r.register(y(id="dailymotion", name="Dailymotion", domains=("dailymotion.com", "dai.ly"), extractors=("dailymotion",),
+                 impersonate=True,
                  status=S.EXPERIMENTAL, last_verified=T, tool_slug="dailymotion-downloader",
                  notes="Production test 2026-12-30: 2 of 2 public videos failed analysis (extraction_failed). Not offered on mtrends.online."))
     r.register(y(id="twitch", name="Twitch", domains=("twitch.tv",), extractors=("twitch",), status=S.TESTED, last_verified=T,

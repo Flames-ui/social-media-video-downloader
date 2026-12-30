@@ -15,6 +15,7 @@ from yt_dlp.utils import DownloadCancelled, DownloadError, ExtractorError
 from ..config import get_settings
 from ..errors import AuthRequired, Cancelled, InvalidParameter, MediaUnavailable, ProcessingFailed, TooLarge, UnsupportedPlatform
 from ..media.operations import MIME
+from ..security import curlguard
 from ..security.netguard import BlockedConnection, guarded
 from .base import (DownloadRequest, DownloadResult, FormatOption, MediaMetadata, PlatformAdapter, ProgressCb,
                    SupportStatus)
@@ -38,6 +39,9 @@ def _refuse_ffmpeg_network_download(self, filename, info_dict):  # pragma: no co
 from yt_dlp.downloader.external import FFmpegFD as _FFmpegFD  # noqa: E402
 
 _FFmpegFD.real_download = _refuse_ffmpeg_network_download  # type: ignore[method-assign]
+
+# Browser-impersonation requests (curl_cffi, native sockets) go through the guarded local proxy.
+IMPERSONATION_AVAILABLE = curlguard.install()
 
 # Analysis runs yt-dlp in threads; bound it so analyze spam can't eat the box. Each extraction can hold
 # several MB of metadata, so small hosts keep this low (ANALYZE_CONCURRENCY, default 2).
@@ -258,12 +262,25 @@ class YtDlpAdapter(PlatformAdapter):
 
     def __init__(self, *, id: str, name: str, domains: tuple[str, ...], status: SupportStatus, extractors: tuple[str, ...],
                  notes: str = "", auth_note: str = "", tool_slug: Optional[str] = None, last_verified: Optional[str] = None,
-                 supports_audio: bool = True, rewrite_url: Optional[Callable[[str], str]] = None):
+                 supports_audio: bool = True, rewrite_url: Optional[Callable[[str], str]] = None,
+                 impersonate: bool = False):
         self.id, self.name, self.domains, self.status = id, name, domains, status
         self.extractor_prefixes = tuple(e.lower() for e in extractors)
         self.notes, self.auth_note, self.tool_slug, self.last_verified = notes, auth_note, tool_slug, last_verified
         self.supports_audio = supports_audio
         self.rewrite_url = rewrite_url or (lambda u: u)
+        # Browser impersonation (curl_cffi) only where a live test showed it helps. Elsewhere it can hurt:
+        # Vimeo's player answers 403 to yt-dlp's impersonated request but serves the plain one.
+        self.impersonate = impersonate
+
+    def _ydl(self, opts: dict) -> "yt_dlp.YoutubeDL":
+        ydl = yt_dlp.YoutubeDL(opts)
+        if not self.impersonate:
+            # Without the curl_cffi handler yt-dlp behaves exactly as when curl_cffi is not installed.
+            director = getattr(ydl, "_request_director", None)
+            if director is not None:
+                director.handlers.pop("CurlCFFI", None)
+        return ydl
 
     # -------------------------------------------------------------- analyze
     def _check_extractor(self, info: dict) -> None:
@@ -279,7 +296,7 @@ class YtDlpAdapter(PlatformAdapter):
             from ..errors import Busy
             raise Busy("The server is busy. Please try again shortly.")
         try:
-            with guarded(), yt_dlp.YoutubeDL(_base_opts()) as ydl:
+            with guarded(), self._ydl(_base_opts()) as ydl:
                 info = ydl.extract_info(self.rewrite_url(url), download=False)
         except (DownloadError, ExtractorError) as exc:
             raise classify_with_hint(exc) from None
@@ -404,7 +421,7 @@ class YtDlpAdapter(PlatformAdapter):
             "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {s.max_media_duration_seconds}"),
         }
         try:
-            with guarded(), yt_dlp.YoutubeDL(opts) as ydl:
+            with guarded(), self._ydl(opts) as ydl:
                 info = ydl.extract_info(self.rewrite_url(req.url), download=False)
                 if not info:
                     raise MediaUnavailable("We could not read this media from the platform.")

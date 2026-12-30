@@ -3,6 +3,10 @@
 fastapi==0.170.2
 uvicorn[standard]==0.58.0
 yt-dlp[default]==2026.12.12
+# Browser impersonation for yt-dlp (Dailymotion/TikTok retry with a browser TLS fingerprint when a server IP
+# is refused). yt-dlp 2026.12.12 accepts curl_cffi 0.10-0.17 only. Its native sockets are kept inside the
+# outbound guard by mtrends/security/curlguard.py.
+curl_cffi==0.17.1
 httpx==0.29.0
 python-multipart==0.0.37
 # S3-compatible storage (STORAGE_BACKEND=s3: Cloudflare R2, Backblaze B2, AWS S3...). Installed by default so
