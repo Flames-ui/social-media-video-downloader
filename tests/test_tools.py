@@ -1,6 +1,7 @@
 """End-to-end processing tests: upload real media, run the job, download the
 result and verify it with ffprobe (format, duration, dimensions, codecs)."""
 import io
+import subprocess
 import time
 import zipfile
 
@@ -219,6 +220,36 @@ def test_inspect(client, video_mp4):
     assert (d["width"], d["height"], d["fps"]) == (640, 360, 25.0)
     assert d["aspect_ratio"] == "16:9" and d["audio_channels"] == 2
     assert abs(d["duration"] - 6) < 0.1 and d["size_bytes"] > 0 and d["bitrate"] > 0
+
+
+def test_inspect_streams_and_tags(client, video_mp4, tmp_path):
+    tagged = tmp_path / "tagged.mp4"
+    long_title = "T" * 500 + "\x07"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video_mp4), "-c", "copy", "-metadata", f"title={long_title}",
+                    "-metadata", "artist=MTrends Test", "-metadata:s:a:0", "language=eng", str(tagged)], check=True)
+    with open(tagged, "rb") as fh:
+        d = client.post("/api/v1/tools/inspect", files={"file": ("t.mp4", fh)}).json()["data"]
+    assert d["stream_count"] == 2 and d["format_long"] == "QuickTime / MOV"
+    v, a = d["streams"]
+    assert (v["type"], v["codec"], v["width"], v["height"], v["fps"], v["pix_fmt"]) == ("video", "h264", 640, 360, 25.0, "yuv420p")
+    assert (a["type"], a["codec"], a["channels"], a["sample_rate"], a["language"]) == ("audio", "aac", 2, 44100, "eng")
+    assert d["tags"]["artist"] == "MTrends Test"
+    assert len(d["tags"]["title"]) == 300 and "\x07" not in d["tags"]["title"]
+
+
+def test_inspect_audio_only(client, audio_wav):
+    with open(audio_wav, "rb") as fh:
+        d = client.post("/api/v1/tools/inspect", files={"file": ("a.wav", fh)}).json()["data"]
+    assert d["width"] is None and d["fps"] is None and d["stream_count"] == 1
+    assert d["streams"][0]["type"] == "audio" and d["streams"][0]["sample_rate"] == 44100
+
+
+def test_job_outputs_do_not_carry_inspector_details(client, video_mp4):
+    from mtrends.media.ffmpeg import probe
+    import asyncio
+    info = asyncio.run(probe(video_mp4))
+    assert "streams" not in info.to_dict() and "tags" not in info.to_dict()
+    assert info.inspect_dict()["streams"]
 
 
 def test_fake_media_rejected(client, tmp_path):

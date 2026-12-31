@@ -21,7 +21,7 @@ import resource
 import shutil
 import signal
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
@@ -144,9 +144,57 @@ class MediaInfo:
     audio_sample_rate: int | None
     rotation: int | None
     is_image: bool
+    # Media Inspector only (inspect_dict); kept out of to_dict() so job outputs stay small.
+    details: dict = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict:
-        return dict(self.__dict__)
+        return {k: v for k, v in self.__dict__.items() if k != "details"}
+
+    def inspect_dict(self) -> dict:
+        return {**self.to_dict(), **self.details}
+
+
+MAX_TAGS = 40
+MAX_TAG_LEN = 300
+
+
+def _clean_tags(tags) -> dict:
+    """Container/stream tags as short printable strings: at most MAX_TAGS keys, values cut to MAX_TAG_LEN."""
+    out: dict = {}
+    if not isinstance(tags, dict):
+        return out
+    for k, v in tags.items():
+        if len(out) >= MAX_TAGS:
+            break
+        key = "".join(ch for ch in str(k) if ch.isprintable())[:64]
+        val = "".join(ch for ch in str(v) if ch.isprintable() or ch == " ")[:MAX_TAG_LEN]
+        if key and val:
+            out[key] = val
+    return out
+
+
+def _stream_details(x: dict) -> dict:
+    kind = x.get("codec_type") or "data"
+    disp = x.get("disposition") or {}
+    tags = x.get("tags") or {}
+    d = {
+        "index": _num(x.get("index"), int), "type": kind, "codec": x.get("codec_name"), "codec_long": x.get("codec_long_name"),
+        "profile": x.get("profile"), "bitrate": _num(x.get("bit_rate"), int), "duration": _num(x.get("duration")),
+        "language": tags.get("language"), "title": (str(tags["title"])[:MAX_TAG_LEN] if tags.get("title") else None),
+        "default": bool(disp.get("default")), "attached_pic": bool(disp.get("attached_pic")),
+    }
+    if kind == "video":
+        rot = None
+        for sd in x.get("side_data_list", []) or []:
+            if "rotation" in sd:
+                rot = _num(sd.get("rotation"), int)
+        d.update({"width": _num(x.get("width"), int), "height": _num(x.get("height"), int), "pix_fmt": x.get("pix_fmt"),
+                  "fps": _ratio(x.get("avg_frame_rate") or x.get("r_frame_rate")), "color_space": x.get("color_space"),
+                  "field_order": x.get("field_order"), "rotation": rot})
+    elif kind == "audio":
+        d.update({"channels": _num(x.get("channels"), int), "channel_layout": x.get("channel_layout"),
+                  "sample_rate": _num(x.get("sample_rate"), int), "sample_fmt": x.get("sample_fmt")})
+    return d
 
 
 IMAGE_CODECS = {"png", "mjpeg", "gif", "webp", "bmp", "jpeg2000", "tiff"}
@@ -222,6 +270,12 @@ async def probe(path: Path, timeout: float = 30) -> MediaInfo:
         audio_sample_rate=_num(a.get("sample_rate"), int) if a else None,
         rotation=rotation,
         is_image=is_image,
+        details={
+            "format_long": fmt.get("format_long_name"),
+            "stream_count": len(streams),
+            "streams": [_stream_details(x) for x in streams],
+            "tags": _clean_tags(fmt.get("tags")),
+        },
     )
 
 

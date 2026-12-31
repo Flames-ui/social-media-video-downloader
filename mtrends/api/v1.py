@@ -706,7 +706,7 @@ async def tool_inspect(request: Request, file: Optional[UploadFile] = File(None)
     try:
         src, info, _ = await resolve_source(file=file, source_job_id=source_job_id, source_output=source_output,
                                             source_token=source_token, dest_dir=work, expect=("video", "audio", "image"))
-        data = info.to_dict()
+        data = info.inspect_dict()
         data["size_bytes"] = data["size_bytes"] or src.stat().st_size
         return ok(data)
     finally:
