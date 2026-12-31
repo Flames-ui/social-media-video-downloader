@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.3 — 2026-12-31
+
+- Job `status_url` and signed `download_url` links use `https://` for public host names and in production. On the live
+  service `PUBLIC_BASE_URL` was not in effect, so the API (behind Render's and Cloudflare's TLS) returned `http://` links,
+  which an https page blocks as mixed content. Local hosts (localhost, IP literals, single-label names) keep `http://`.
+  `PUBLIC_BASE_URL` still wins when set. Tests: `tests/test_download_link_scheme.py` (11 cases).
+- Docs: Render Free is the production host for `api.mtrends.online`; the Oracle Cloud guide is reference only and not used.
+
 ## 2.4.2 — 2026-12-30
 
 - Browser impersonation (curl_cffi 0.17.1) for TikTok and Dailymotion. Dailymotion refuses the server IP's plain

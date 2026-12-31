@@ -5,7 +5,11 @@ spins down after 15 minutes without traffic and takes about a minute to wake up.
 below. Nothing in this repository creates the Render service or changes DNS: those are manual steps.
 
 > Render says Free instances are for testing and hobby projects, not production. Expect cold starts and
-> lost jobs on every restart. For steady traffic use a paid instance (2 GB+) or the Oracle server (DEPLOYMENT.md).
+> lost jobs on every restart. For steady traffic use a paid instance (2 GB+). This is the production host for `api.mtrends.online`
+> (checked 31 Dec 2026); Oracle Cloud is not used.
+>
+> `PUBLIC_BASE_URL` was not in effect on the live service on 31 Dec 2026 (job and download links came back as `http://`).
+> Set it to `https://api.mtrends.online` in the Render dashboard; since 2.4.3 the API also upgrades links for public host names itself.
 
 ## 1. Create the service (manual)
 

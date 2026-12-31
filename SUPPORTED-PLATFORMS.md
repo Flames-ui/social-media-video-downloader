@@ -39,7 +39,7 @@ A status describes the platform as a whole; a pass shows the tested links worked
 - For `requires_authorized_authentication`, `official_api_only` and `unsupported`, show the note — never a working-looking button.
 
 ## Monitoring without GitHub Actions
-Platforms break without warning, so re-check them on a schedule. On the Oracle server the weekly `mtrends-api-update.timer` already rebuilds with the newest yt-dlp; for a daily live check, add a cron entry on the same server:
+Platforms break without warning, so re-check them on a schedule. Production runs on Render Free, which rebuilds the image (and yt-dlp) on every deploy of `main`; there is no server cron there. If you self-host on a VPS, a daily live check can be a cron entry like this:
 
 ```bash
 # daily at 06:00: update yt-dlp in a scratch venv, run the live suite, ping a dead-man's switch only on success

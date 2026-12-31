@@ -8,12 +8,16 @@ The service is one container: FastAPI + in-process workers + FFmpeg. It needs a 
 
 > **Production start-up checks**: with `APP_ENV=production` the app exits at start-up if `SIGNING_SECRET` is missing or shorter than 32 characters, `CORS_ORIGINS` is `*`, or `PUBLIC_BASE_URL` is not https.
 
-## Render Free (Docker, 512 MB)
+> **Production on 31 Dec 2026:** `https://api.mtrends.online` is served by the Render Free service `social-media-video-downloader`
+> (DNS CNAME → `social-media-video-downloader-da5y.onrender.com`; responses carry Render's `rndr-id` header; `/ready` reports a 512 MB cgroup).
+> The owner has ruled out Oracle Cloud for MTrends, so the Oracle files below are kept only as reference and are **not used**.
+
+## Render Free (Docker, 512 MB) — production
 
 `render.yaml` + **[RENDER.md](RENDER.md)**: service settings, env vars, `api.mtrends.online` on Cloudflare DNS,
 health checks, how the backend stays inside 512 MB, and the limits of ephemeral storage and cold starts.
 
-## Option A — Oracle Cloud Always Free (production for mtrends.online, $0)
+## Option A — Oracle Cloud Always Free (reference only, not used for MTrends)
 
 One Always Free Arm server (2 OCPU / 12 GB) runs `docker-compose.yml` (this API + Caddy for HTTPS).
 Files stay on the server's disk and expire after an hour. Step-by-step: **[deploy/oracle/README.md](deploy/oracle/README.md)**;
@@ -21,7 +25,7 @@ one-command install: `deploy/oracle/install.sh`; why this host: [FREE-HOSTING-RE
 
 > The earlier Cloudflare Containers setup (`workers/media-api` in Flames-ui/meta-trends) needs the
 > Workers Paid plan and R2, so it is **not used**. The site calls `https://api.mtrends.online`
-> directly, which this server answers.
+> directly, which the Render service answers.
 
 ## Option B — Any VPS with Docker (Hetzner, DigitalOcean, Contabo, …)
 

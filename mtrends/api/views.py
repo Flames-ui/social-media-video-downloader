@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import time
 from typing import Optional
 from urllib.parse import urlencode
@@ -21,7 +22,25 @@ def api_base(request: Optional[Request]) -> str:
     s = get_settings()
     if s.public_base_url:
         return s.public_base_url
-    return request_scheme_host(request) if request is not None else ""
+    base = request_scheme_host(request) if request is not None else ""
+    # Behind Render/Cloudflare the app sees plain http even though clients used https, and an http
+    # link on an https page is blocked as mixed content. Upgrade links for public host names and in
+    # production; keep http for local development hosts (localhost, IPs, single-label names).
+    if base.startswith("http://") and (s.is_production or _is_public_host(base[len("http://"):])):
+        base = "https://" + base[len("http://"):]
+    return base
+
+
+def _is_public_host(hostport: str) -> bool:
+    host = hostport.rsplit(":", 1)[0] if not hostport.startswith("[") else hostport
+    host = host.strip("[]").lower()
+    if not host or "." not in host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False  # IP literal: a developer or private host, not the public API name
+    except ValueError:
+        return True
 
 
 def job_view(job: Job, request: Optional[Request] = None) -> dict:
